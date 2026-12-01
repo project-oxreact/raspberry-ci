@@ -1,0 +1,287 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::pipeline::{ResourceSpec, TargetTuple};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuApi {
+    Cuda,
+    Rocm,
+    Vulkan,
+    Metal,
+    Dx12,
+    Directml,
+    Opencl,
+}
+
+impl GpuApi {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Cuda => "cuda",
+            Self::Rocm => "rocm",
+            Self::Vulkan => "vulkan",
+            Self::Metal => "metal",
+            Self::Dx12 => "dx12",
+            Self::Directml => "directml",
+            Self::Opencl => "opencl",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Apple,
+    Intel,
+    Qualcomm,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuDevice {
+    pub device_id: String,
+    pub index: u32,
+    pub vendor: GpuVendor,
+    pub model: String,
+    pub driver: String,
+    pub vram_total_bytes: u64,
+    pub vram_free_bytes: u64,
+    pub supported_apis: Vec<GpuApi>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuBinding {
+    pub device_id: String,
+    pub device_index: u32,
+    pub vendor: GpuVendor,
+    pub model: String,
+    pub driver: String,
+    pub exclusive: bool,
+    pub env_vars: BTreeMap<String, String>,
+    pub vram_before_bytes: Option<u64>,
+    pub vram_after_bytes: Option<u64>,
+    pub peak_vram_bytes: Option<u64>,
+}
+
+impl GpuBinding {
+    pub fn from_device(dev: &GpuDevice, exclusive: bool) -> Self {
+        let mut env_vars = BTreeMap::new();
+        let idx = dev.index.to_string();
+        match dev.vendor {
+            GpuVendor::Nvidia => {
+                env_vars.insert("CUDA_VISIBLE_DEVICES".to_string(), idx.clone());
+                env_vars.insert("MESA_VK_DEVICE_SELECT".to_string(), dev.device_id.clone());
+            }
+            GpuVendor::Amd => {
+                env_vars.insert("ROCR_VISIBLE_DEVICES".to_string(), idx.clone());
+                env_vars.insert("HIP_VISIBLE_DEVICES".to_string(), idx.clone());
+                env_vars.insert("MESA_VK_DEVICE_SELECT".to_string(), dev.device_id.clone());
+            }
+            GpuVendor::Apple => {
+                env_vars.insert("MTL_DEVICE".to_string(), dev.device_id.clone());
+            }
+            GpuVendor::Intel | GpuVendor::Qualcomm | GpuVendor::Unknown => {
+                env_vars.insert("MESA_VK_DEVICE_SELECT".to_string(), dev.device_id.clone());
+                env_vars.insert("DXGI_ADAPTER_INDEX".to_string(), idx.clone());
+            }
+        }
+        env_vars.insert("RCI_GPU_DEVICE_ID".to_string(), dev.device_id.clone());
+        env_vars.insert("RCI_GPU_MODEL".to_string(), dev.model.clone());
+        env_vars.insert("RCI_GPU_DRIVER".to_string(), dev.driver.clone());
+
+        Self {
+            device_id: dev.device_id.clone(),
+            device_index: dev.index,
+            vendor: dev.vendor,
+            model: dev.model.clone(),
+            driver: dev.driver.clone(),
+            exclusive,
+            env_vars,
+            vram_before_bytes: Some(dev.vram_total_bytes.saturating_sub(dev.vram_free_bytes)),
+            vram_after_bytes: None,
+            peak_vram_bytes: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunnerStatus {
+    Online,
+    Cordoned,
+    Draining,
+    Offline,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GpuSlotLease {
+    pub runner_id: String,
+    pub device_id: String,
+    pub run_id: String,
+    pub step_id: String,
+    pub exclusive: bool,
+    pub leased_at_ns: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerRecord {
+    pub runner_id: String,
+    pub hostname: String,
+    pub target: TargetTuple,
+    pub cert_fingerprint: String,
+    pub pubkey_hex: String,
+    pub supervision_driver: String,
+    pub workspace_fs: String,
+    pub cpu_cores: u32,
+    pub memory_total_bytes: u64,
+    pub memory_used_bytes: u64,
+    pub load_avg_1m: f32,
+    pub max_concurrent_steps: u32,
+    pub active_steps: u32,
+    pub gpus: Vec<GpuDevice>,
+    pub status: RunnerStatus,
+    pub last_heartbeat_ns: u64,
+    pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SlotMatchResult {
+    Matched {
+        runner_id: String,
+        gpu_device_ids: Vec<String>,
+    },
+    Waiting {
+        reason: String,
+    },
+}
+
+/// Stateless matcher that evaluates candidate runners and currently active GPU leases.
+pub struct GpuSlotMatcher;
+
+impl GpuSlotMatcher {
+    pub fn match_step(
+        target: Option<&TargetTuple>,
+        resources: &ResourceSpec,
+        runners: &[RunnerRecord],
+        active_leases: &[GpuSlotLease],
+    ) -> SlotMatchResult {
+        let min_vram = resources.gpu_vram_min_bytes().ok().flatten().unwrap_or(0);
+
+        let target_runners: Vec<&RunnerRecord> = runners
+            .iter()
+            .filter(|r| {
+                r.status == RunnerStatus::Online
+                    && match target {
+                        Some(t) => &r.target == t,
+                        None => true,
+                    }
+            })
+            .collect();
+
+        if target_runners.is_empty() {
+            let target_str = target
+                .map(|t| t.display_key())
+                .unwrap_or_else(|| "any".to_string());
+            return SlotMatchResult::Waiting {
+                reason: format!("no_online_runner[{target_str}]"),
+            };
+        }
+
+        let mut saw_capable_gpu_hardware = false;
+        let mut saw_capacity_busy = false;
+
+        // Sort candidates by least active steps for even distribution
+        let mut candidates = target_runners;
+        candidates.sort_by_key(|r| (r.active_steps, r.runner_id.clone()));
+
+        for runner in candidates {
+            if runner.active_steps >= runner.max_concurrent_steps {
+                saw_capacity_busy = true;
+                continue;
+            }
+
+            if resources.gpu == 0 {
+                return SlotMatchResult::Matched {
+                    runner_id: runner.runner_id.clone(),
+                    gpu_device_ids: vec![],
+                };
+            }
+
+            let matching_gpus: Vec<&GpuDevice> = runner
+                .gpus
+                .iter()
+                .filter(|g| {
+                    let api_ok = match resources.gpu_api {
+                        Some(api) => g.supported_apis.contains(&api),
+                        None => true,
+                    };
+                    let vram_ok = g.vram_total_bytes >= min_vram;
+                    api_ok && vram_ok
+                })
+                .collect();
+
+            if matching_gpus.len() < resources.gpu as usize {
+                continue;
+            }
+            saw_capable_gpu_hardware = true;
+
+            let available_gpus: Vec<&GpuDevice> = matching_gpus
+                .into_iter()
+                .filter(|g| {
+                    let leases_on_dev: Vec<&GpuSlotLease> = active_leases
+                        .iter()
+                        .filter(|l| l.runner_id == runner.runner_id && l.device_id == g.device_id)
+                        .collect();
+                    if resources.gpu_exclusive {
+                        leases_on_dev.is_empty()
+                    } else {
+                        !leases_on_dev.iter().any(|l| l.exclusive)
+                    }
+                })
+                .collect();
+
+            if available_gpus.len() >= resources.gpu as usize {
+                let ids = available_gpus
+                    .into_iter()
+                    .take(resources.gpu as usize)
+                    .map(|g| g.device_id.clone())
+                    .collect();
+                return SlotMatchResult::Matched {
+                    runner_id: runner.runner_id.clone(),
+                    gpu_device_ids: ids,
+                };
+            }
+        }
+
+        let target_str = target
+            .map(|t| t.display_key())
+            .unwrap_or_else(|| "any".to_string());
+        if resources.gpu > 0 {
+            let api_str = resources
+                .gpu_api
+                .map(|a| a.as_str())
+                .unwrap_or("any");
+            if saw_capable_gpu_hardware {
+                SlotMatchResult::Waiting {
+                    reason: format!("gpu_slot[{api_str}] on {target_str}"),
+                }
+            } else {
+                SlotMatchResult::Waiting {
+                    reason: format!("no_capable_gpu[{api_str}] on {target_str}"),
+                }
+            }
+        } else if saw_capacity_busy {
+            SlotMatchResult::Waiting {
+                reason: format!("runner_capacity on {target_str}"),
+            }
+        } else {
+            SlotMatchResult::Waiting {
+                reason: format!("no_eligible_runner[{target_str}]"),
+            }
+        }
+    }
+}

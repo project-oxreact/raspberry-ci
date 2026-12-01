@@ -1,0 +1,56 @@
+[pipeline]
+name = "local-frontier-demo"
+schema_version = 1
+description = "Demonstrates Dynamic Frontier readiness, soft wants degradation, milestone advancement, dynamic subgraph splicing, and reverse-dep service teardown."
+
+[env]
+RCI_DEMO_MODE = "glass-box"
+
+[step.mock-service]
+kind = "service"
+shell = ["bash", "-euo", "pipefail", "-c"]
+script = """
+echo "mock-service booting..."
+sleep 0.2
+echo "mock-service ready"
+sleep 30
+"""
+
+[step.optional-cache]
+kind = "task"
+shell = ["bash", "-euo", "pipefail", "-c"]
+script = """
+echo "simulating cold cache miss (soft dependency failure)"
+exit 1
+"""
+
+[step.compile-and-discover]
+kind = "task"
+capabilities = ["emit-subgraph"]
+shell = ["bash", "-euo", "pipefail", "-c"]
+script = """
+echo "compiling core shaders..."
+echo "::rci-milestone::shaders-compiled"
+sleep 0.2
+cat > "$RCI_SUBGRAPH_OUT" <<'EOF'
+[step.dynamic-unit-a]
+kind = "task"
+exec = ["echo", "dynamic fan-out unit A passed"]
+
+[step.dynamic-unit-b]
+kind = "task"
+exec = ["echo", "dynamic fan-out unit B passed"]
+[step.dynamic-unit-b.dependencies]
+requires = ["dynamic-unit-a"]
+EOF
+echo "emitted dynamic subgraph to $RCI_SUBGRAPH_OUT"
+"""
+[step.compile-and-discover.dependencies]
+requires = ["sys.checkout", "mock-service"]
+wants = ["optional-cache"]
+
+[step.shader-smoke-test]
+kind = "task"
+exec = ["echo", "unblocked early via shaders-compiled milestone!"]
+[step.shader-smoke-test.dependencies]
+requires = ["compile-and-discover:shaders-compiled", "mock-service"]

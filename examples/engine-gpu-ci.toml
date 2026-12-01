@@ -1,0 +1,60 @@
+[pipeline]
+name = "engine-gpu-ci"
+schema_version = 1
+description = "6-target cross-platform GPU pipeline from Raspberry CI Architecture Specification v1.1"
+
+[step.postgres]
+kind = "service"
+target = { os = "linux", arch = "aarch64" }
+exec = ["postgres", "-D", "/var/lib/postgresql/data"]
+[step.postgres.readiness]
+type = "tcp-port"
+port = 5432
+interval_ms = 200
+timeout_ms = 15000
+
+[step.warm-cache]
+kind = "task"
+target = { os = "linux", arch = "x86_64" }
+exec = ["rci-cache-prefetch", "--lockfile", "Cargo.lock"]
+
+[step.build-linux-x64]
+kind = "task"
+target = { os = "linux", arch = "x86_64" }
+exec = ["cargo", "build", "--release", "--locked"]
+[step.build-linux-x64.dependencies]
+wants = ["warm-cache"]
+
+[step.vulkan-compute-tests]
+kind = "task"
+target = { os = "linux", arch = "x86_64" }
+exec = ["cargo", "nextest", "run", "--test", "vulkan_compute"]
+[step.vulkan-compute-tests.resources]
+gpu = 1
+gpu_api = "vulkan"
+gpu_vram_min = "4GiB"
+gpu_exclusive = true
+[step.vulkan-compute-tests.secrets]
+allow = ["test_dataset_token"]
+[step.vulkan-compute-tests.dependencies]
+requires = ["build-linux-x64", "postgres"]
+
+[step.metal-render-tests]
+kind = "task"
+target = { os = "darwin", arch = "aarch64" }
+exec = ["cargo", "nextest", "run", "--test", "metal_render"]
+[step.metal-render-tests.resources]
+gpu = 1
+gpu_api = "metal"
+[step.metal-render-tests.dependencies]
+requires = ["sys.checkout"]
+
+[step.dx12-render-tests]
+kind = "task"
+target = { os = "windows", arch = "aarch64" }
+exec = ["cargo.exe", "nextest", "run", "--test", "dx12_render"]
+[step.dx12-render-tests.resources]
+gpu = 1
+gpu_api = "dx12"
+[step.dx12-render-tests.dependencies]
+requires = ["sys.checkout"]

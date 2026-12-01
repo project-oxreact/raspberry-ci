@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rci-core",
+    "crates/rci-proto",
+    "crates/rci-runner",
+    "crates/rci-server",
+    "crates/rci-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+repository = "https://github.com/project-strange-quark/raspberry-ci"
+authors = ["Raspberry CI Contributors"]
+
+[workspace.dependencies]
+rci-core = { path = "crates/rci-core" }
+rci-proto = { path = "crates/rci-proto" }
+rci-runner = { path = "crates/rci-runner" }
+
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+tokio = { version = "1.44", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures = "0.3"
+bytes = "1.10"
+async-stream = "0.3"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+base64 = "0.22"
+sha2 = "0.10"
+hmac = "0.12"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8"] }
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+aho-corasick = "1.1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+axum = { version = "0.8", features = ["macros", "ws"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+rcgen = "0.13"
+clap = { version = "4.5", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tempfile = "3.15"
+walkdir = "2.5"
+libloading = "0.8"
+libc = "0.2"

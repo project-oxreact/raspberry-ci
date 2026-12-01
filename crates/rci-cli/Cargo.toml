@@ -1,0 +1,30 @@
+[package]
+name = "rci-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "rci"
+path = "src/main.rs"
+
+[dependencies]
+rci-core.workspace = true
+rci-proto.workspace = true
+rci-runner.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+futures.workspace = true
+chrono.workspace = true
+hex.workspace = true
+base64.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+reqwest.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tempfile.workspace = true

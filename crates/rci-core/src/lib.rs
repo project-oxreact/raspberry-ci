@@ -1,0 +1,558 @@
+pub mod cas;
+pub mod diff;
+pub mod error;
+pub mod frontier;
+pub mod gpu;
+pub mod ledger;
+pub mod pipeline;
+pub mod storage;
+pub mod vault;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rand::RngCore;
+use rand::rngs::OsRng;
+
+const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+pub fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Generates a sortable Crockford Base32 ULID-style suffix (12 chars) for crisp human-readable IDs like `run_01JFK8X29M7P`.
+pub fn generate_ulid_short() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut rnd = [0u8; 6];
+    OsRng.fill_bytes(&mut rnd);
+
+    let mut out = String::with_capacity(14);
+    // 8 chars for 40 bits of timestamp (ms)
+    for shift in (0..8).rev() {
+        let idx = ((ms >> (shift * 5)) & 0x1F) as usize;
+        out.push(CROCKFORD[idx] as char);
+    }
+    // 6 chars for 30 bits of randomness
+    let rval = u64::from_be_bytes([0, 0, rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5]]);
+    for shift in (0..6).rev() {
+        let idx = ((rval >> (shift * 5)) & 0x1F) as usize;
+        out.push(CROCKFORD[idx] as char);
+    }
+    out
+}
+
+pub fn new_run_id() -> String {
+    format!("run_{}", generate_ulid_short())
+}
+
+pub fn new_runner_id(os: &str, arch: &str, suffix: &str) -> String {
+    let clean: String = suffix
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .take(16)
+        .collect();
+    format!("rn_{os}_{arch}_{clean}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::cas::{CasStore, LocalCas};
+    use crate::diff::diff_runs;
+    use crate::frontier::{NodeEvent, NodeState, RunGraph, SchedulerAction};
+    use crate::gpu::{GpuApi, GpuBinding, GpuDevice, GpuVendor, RunnerRecord, RunnerStatus};
+    use crate::ledger::{
+        Actor, ActorKind, EnvVarProvenance, LedgerSigner, StepManifest, export_intoto_jsonl,
+        verify_audit_chain, verify_intoto_jsonl,
+    };
+    use crate::pipeline::{PipelineSpec, SubgraphSpec, TargetTuple};
+    use crate::storage::{AuditQuery, SqliteStore};
+    use crate::vault::{MasterKey, VaultCrypto};
+
+    fn make_runner(id: &str, os: &str, arch: &str, gpus: Vec<GpuDevice>) -> RunnerRecord {
+        RunnerRecord {
+            runner_id: id.to_string(),
+            hostname: id.to_string(),
+            target: TargetTuple {
+                os: os.to_string(),
+                arch: arch.to_string(),
+            },
+            cert_fingerprint: "sha256:test".to_string(),
+            pubkey_hex: "00".repeat(32),
+            supervision_driver: "cgroups-v2".to_string(),
+            workspace_fs: "overlayfs".to_string(),
+            cpu_cores: 16,
+            memory_total_bytes: 32 * 1024 * 1024 * 1024,
+            memory_used_bytes: 4 * 1024 * 1024 * 1024,
+            load_avg_1m: 0.4,
+            max_concurrent_steps: 4,
+            active_steps: 0,
+            gpus,
+            status: RunnerStatus::Online,
+            last_heartbeat_ns: 1,
+            labels: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn kahn_detects_exact_cycle() {
+        let toml = r#"
+            [pipeline]
+            name = "cycle-test"
+            schema_version = 1
+
+            [step.a]
+            exec = ["true"]
+            [step.a.dependencies]
+            requires = ["c"]
+
+            [step.b]
+            exec = ["true"]
+            [step.b.dependencies]
+            requires = ["a"]
+
+            [step.c]
+            exec = ["true"]
+            [step.c.dependencies]
+            requires = ["b"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let err = RunGraph::compile("run_cyc", &spec, &BTreeMap::new(), 1).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cycle"), "expected cycle error, got: {msg}");
+        assert!(msg.contains("->"), "expected cycle path, got: {msg}");
+    }
+
+    #[test]
+    fn frontier_service_readiness_gpu_lease_soft_dep_and_reverse_teardown() {
+        let toml = r#"
+            [pipeline]
+            name = "engine-gpu-ci"
+            schema_version = 1
+
+            [step.postgres]
+            kind = "service"
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["postgres"]
+            [step.postgres.readiness]
+            type = "tcp-port"
+            port = 5432
+
+            [step.warm-cache]
+            kind = "task"
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["rci-cache-prefetch"]
+
+            [step.build]
+            kind = "task"
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "build"]
+            [step.build.dependencies]
+            wants = ["warm-cache"]
+
+            [step.gpu-a]
+            kind = "task"
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "test", "gpu_a"]
+            [step.gpu-a.resources]
+            gpu = 1
+            gpu_api = "vulkan"
+            gpu_vram_min = "4GiB"
+            gpu_exclusive = true
+            [step.gpu-a.dependencies]
+            requires = ["build", "postgres"]
+
+            [step.gpu-b]
+            kind = "task"
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "test", "gpu_b"]
+            [step.gpu-b.resources]
+            gpu = 1
+            gpu_api = "vulkan"
+            gpu_vram_min = "4GiB"
+            gpu_exclusive = true
+            [step.gpu-b.dependencies]
+            requires = ["build", "postgres"]
+        "#;
+
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_sim1", &spec, &BTreeMap::new(), 10).unwrap();
+
+        let gpu0 = GpuDevice {
+            device_id: "pci:0000:01:00.0".to_string(),
+            index: 0,
+            vendor: GpuVendor::Nvidia,
+            model: "NVIDIA RTX 4090".to_string(),
+            driver: "560.35.03".to_string(),
+            vram_total_bytes: 24 * 1024 * 1024 * 1024,
+            vram_free_bytes: 23 * 1024 * 1024 * 1024,
+            supported_apis: vec![GpuApi::Cuda, GpuApi::Vulkan],
+        };
+        let mut runners = vec![make_runner("rn_linux_x64_gpu01", "linux", "x86_64", vec![gpu0])];
+
+        // Dispatch initial frontier (postgres + warm-cache)
+        let out = graph.try_dispatch_frontier(&mut runners, 20);
+        assert_eq!(out.actions.len(), 2);
+
+        // Postgres becomes Ready (stays alive!)
+        graph
+            .on_node_event("postgres", NodeEvent::Started, &mut runners, 30)
+            .unwrap();
+        graph
+            .on_node_event("postgres", NodeEvent::Ready, &mut runners, 40)
+            .unwrap();
+        assert_eq!(graph.nodes["postgres"].state, NodeState::Ready);
+
+        // warm-cache fails -> build still enters frontier via `wants` with degraded_deps annotation
+        graph
+            .on_node_event("warm-cache", NodeEvent::Started, &mut runners, 45)
+            .unwrap();
+        let out = graph
+            .on_node_event(
+                "warm-cache",
+                NodeEvent::Failed {
+                    exit_code: Some(1),
+                    reason: "cache miss".to_string(),
+                    duration_ms: 5,
+                },
+                &mut runners,
+                50,
+            )
+            .unwrap();
+        assert_eq!(graph.nodes["build"].degraded_deps.len(), 1);
+        assert!(out.actions.iter().any(|a| matches!(
+            a,
+            SchedulerAction::DispatchStep { step_id, .. } if step_id == "build"
+        )));
+
+        // build succeeds -> both gpu-a and gpu-b enter frontier, only 1 exclusive GPU exists!
+        graph
+            .on_node_event("build", NodeEvent::Started, &mut runners, 60)
+            .unwrap();
+        let out = graph
+            .on_node_event(
+                "build",
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 100,
+                },
+                &mut runners,
+                70,
+            )
+            .unwrap();
+
+        let dispatched_gpu_steps: Vec<&str> = out
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                SchedulerAction::DispatchStep { step_id, .. } => Some(step_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dispatched_gpu_steps.len(), 1);
+        let first_gpu = dispatched_gpu_steps[0].to_string();
+        let second_gpu = if first_gpu == "gpu-a" { "gpu-b" } else { "gpu-a" };
+
+        // Second GPU step must be explicitly waiting on gpu_slot[vulkan]
+        assert_eq!(graph.nodes[second_gpu].state, NodeState::Frontier);
+        assert!(
+            graph.nodes[second_gpu]
+                .display_status()
+                .contains("FRONTIER (WAITING: gpu_slot[vulkan] on linux/x86_64)"),
+            "unexpected display status: {}",
+            graph.nodes[second_gpu].display_status()
+        );
+
+        // First GPU step finishes -> releases GPU lease -> second GPU step dispatches immediately!
+        graph
+            .on_node_event(&first_gpu, NodeEvent::Started, &mut runners, 80)
+            .unwrap();
+        let out = graph
+            .on_node_event(
+                &first_gpu,
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 50,
+                },
+                &mut runners,
+                90,
+            )
+            .unwrap();
+        assert!(out.actions.iter().any(|a| matches!(
+            a,
+            SchedulerAction::DispatchStep { step_id, .. } if step_id == second_gpu
+        )));
+
+        // Second GPU step finishes -> postgres has no more active consumers -> reverse-dep teardown!
+        graph
+            .on_node_event(second_gpu, NodeEvent::Started, &mut runners, 100)
+            .unwrap();
+        let out = graph
+            .on_node_event(
+                second_gpu,
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 50,
+                },
+                &mut runners,
+                110,
+            )
+            .unwrap();
+        assert_eq!(graph.nodes["postgres"].state, NodeState::Stopping);
+        assert!(out.actions.iter().any(|a| matches!(
+            a,
+            SchedulerAction::StopService { step_id, .. } if step_id == "postgres"
+        )));
+    }
+
+    #[test]
+    fn dynamic_subgraph_splicing_and_milestone_edges() {
+        let toml = r#"
+            [pipeline]
+            name = "fanout-test"
+            schema_version = 1
+
+            [step.discover]
+            kind = "task"
+            exec = ["echo", "discover"]
+            capabilities = ["emit-subgraph"]
+
+            [step.after-milestone]
+            kind = "task"
+            exec = ["echo", "after"]
+            [step.after-milestone.dependencies]
+            requires = ["discover:shaders-compiled"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_fan", &spec, &BTreeMap::new(), 1).unwrap();
+        let mut runners = vec![make_runner("rn_1", "linux", "x86_64", vec![])];
+        graph.try_dispatch_frontier(&mut runners, 2);
+        graph
+            .on_node_event("discover", NodeEvent::Started, &mut runners, 3)
+            .unwrap();
+
+        // Milestone unblocks downstream before discover finishes!
+        let out = graph
+            .on_node_event(
+                "discover",
+                NodeEvent::MilestoneReached {
+                    name: "shaders-compiled".to_string(),
+                },
+                &mut runners,
+                4,
+            )
+            .unwrap();
+        assert!(out.actions.iter().any(|a| matches!(
+            a,
+            SchedulerAction::DispatchStep { step_id, .. } if step_id == "after-milestone"
+        )));
+
+        // Splice a pure-TOML dynamic subgraph
+        let sub_toml = r#"
+            [step.crate-foo]
+            exec = ["cargo", "test", "-p", "foo"]
+            [step.crate-bar]
+            exec = ["cargo", "test", "-p", "bar"]
+            [step.crate-bar.dependencies]
+            requires = ["crate-foo"]
+        "#;
+        let (sub, digest) = SubgraphSpec::parse_toml(sub_toml).unwrap();
+        let out = graph
+            .splice_subgraph("discover", &sub, &digest, &mut runners, 5)
+            .unwrap();
+        assert!(graph.nodes.contains_key("crate-foo"));
+        assert!(graph.nodes.contains_key("crate-bar"));
+        assert!(out.actions.iter().any(|a| matches!(
+            a,
+            SchedulerAction::DispatchStep { step_id, .. } if step_id == "crate-foo"
+        )));
+    }
+
+    #[test]
+    fn sqlite_audit_ledger_append_only_and_intoto_verify() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let signer = LedgerSigner::generate();
+        let actor = Actor {
+            kind: ActorKind::Server,
+            id: "rci-server".to_string(),
+            cert_fingerprint: None,
+        };
+
+        store
+            .append_audit_event(
+                &signer,
+                "run_01TEST",
+                None,
+                "RunCreated",
+                1000,
+                actor.clone(),
+                serde_json::json!({"pipeline": "demo"}),
+            )
+            .unwrap();
+        store
+            .append_audit_event(
+                &signer,
+                "run_01TEST",
+                Some("build".to_string()),
+                "StepFinished",
+                2000,
+                actor,
+                serde_json::json!({"exit_code": 0}),
+            )
+            .unwrap();
+
+        // Verify SQLite append-only triggers reject UPDATE and DELETE
+        assert!(
+            store
+                .exec_raw_for_test("UPDATE audit_events SET event_type = 'Hacked' WHERE seq = 1")
+                .is_err()
+        );
+        assert!(
+            store
+                .exec_raw_for_test("DELETE FROM audit_events WHERE seq = 1")
+                .is_err()
+        );
+
+        let events = store
+            .query_audit_events(&AuditQuery {
+                run_id: Some("run_01TEST".to_string()),
+                actor_id: None,
+                event_type: None,
+                step_id: None,
+            })
+            .unwrap();
+        let report = verify_audit_chain(&events, Some(&signer.pubkey_hex()));
+        assert!(report.valid, "errors: {:?}", report.errors);
+        assert_eq!(report.event_count, 2);
+
+        // Export and verify SLSA v1.0 .intoto.jsonl bundle offline
+        let bundle = export_intoto_jsonl("run_01TEST", "demo", "sha256:abcd", &events, &signer)
+            .unwrap();
+        let bundle_report = verify_intoto_jsonl(&bundle, Some(&signer.pubkey_hex())).unwrap();
+        assert!(bundle_report.valid, "errors: {:?}", bundle_report.errors);
+    }
+
+    #[test]
+    fn vault_envelope_encryption_dek_rotation_and_policy() {
+        let kek1 = MasterKey::generate();
+        let vault1 = VaultCrypto::new(kek1);
+        let rec = vault1
+            .encrypt_secret(
+                "default",
+                "test_dataset_token",
+                1,
+                b"super-secret-value-42",
+                vec!["vulkan-compute-tests".to_string()],
+                100,
+                "operator".to_string(),
+            )
+            .unwrap();
+
+        // Allowed step gets lease
+        let lease = vault1
+            .mint_step_lease("vulkan-compute-tests", &rec, 300)
+            .unwrap();
+        assert_eq!(lease.value, "super-secret-value-42");
+        assert!(lease.hmac_commitment.starts_with("hmac-sha256:"));
+
+        // Disallowed step is rejected
+        assert!(vault1.mint_step_lease("untrusted-step", &rec, 300).is_err());
+
+        // Rotate KEK without re-encrypting payload ciphertext
+        let kek2 = MasterKey::generate();
+        let rotated = vault1.rewrap_dek(&rec, &kek2).unwrap();
+        assert_eq!(rotated.ciphertext, rec.ciphertext);
+        let vault2 = VaultCrypto::new(kek2);
+        assert_eq!(
+            vault2.decrypt_secret(&rotated).unwrap(),
+            "super-secret-value-42"
+        );
+    }
+
+    #[test]
+    fn local_cas_and_run_diff_detects_gpu_driver_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = LocalCas::open(dir.path()).unwrap();
+        let digest = cas.put_bytes(b"hello raspberry cas").unwrap();
+        assert!(cas.exists(&digest));
+        assert_eq!(cas.get_bytes(&digest).unwrap(), b"hello raspberry cas");
+
+        let toml = r#"
+            [pipeline]
+            name = "diff-demo"
+            schema_version = 1
+            [step.shader]
+            exec = ["cargo", "test"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (g1, _) = RunGraph::compile("run_A", &spec, &BTreeMap::new(), 1).unwrap();
+        let (g2, _) = RunGraph::compile("run_B", &spec, &BTreeMap::new(), 2).unwrap();
+
+        let mk_manifest = |run_id: &str, driver: &str, hmac: &str| StepManifest {
+            run_id: run_id.to_string(),
+            step_id: "shader".to_string(),
+            attempt: 1,
+            kind: "task".to_string(),
+            argv: vec!["cargo".to_string(), "test".to_string()],
+            shell: None,
+            script_sha256: None,
+            workdir: "/tmp".to_string(),
+            workspace_method: Some("overlayfs".to_string()),
+            workspace_snapshot_hash: None,
+            env_provenance: vec![EnvVarProvenance {
+                key: "API_TOKEN".to_string(),
+                origin: "vault:API_TOKEN@v1".to_string(),
+                is_secret: true,
+                value: None,
+                hmac_commitment: Some(hmac.to_string()),
+            }],
+            env_manifest_digest: "sha256:1".to_string(),
+            secret_leases: vec![],
+            gpu_binding: Some(GpuBinding {
+                device_id: "pci:0000:01:00.0".to_string(),
+                device_index: 0,
+                vendor: GpuVendor::Nvidia,
+                model: "NVIDIA RTX 4090".to_string(),
+                driver: driver.to_string(),
+                exclusive: true,
+                env_vars: BTreeMap::new(),
+                vram_before_bytes: Some(100),
+                vram_after_bytes: Some(200),
+                peak_vram_bytes: Some(4096),
+            }),
+            runner_id: Some("rn_1".to_string()),
+            runner_cert_fingerprint: None,
+            exit_code: Some(0),
+            duration_ms: Some(1200),
+            log_merkle_root: Some("sha256:aa".to_string()),
+            resource_usage: None,
+            attestation_signature: None,
+        };
+
+        let mut ma = BTreeMap::new();
+        ma.insert("shader".to_string(), mk_manifest("run_A", "560.35.03", "hmac-sha256:aaa"));
+        let mut mb = BTreeMap::new();
+        mb.insert("shader".to_string(), mk_manifest("run_B", "565.10.00", "hmac-sha256:bbb"));
+
+        let diff = diff_runs(&g1.snapshot(), &ma, &g2.snapshot(), &mb);
+        assert_eq!(diff.step_diffs.len(), 1);
+        let sd = &diff.step_diffs[0];
+        assert!(sd.gpu_drift.is_some());
+        assert_eq!(sd.gpu_drift.as_ref().unwrap().driver_before.as_deref(), Some("560.35.03"));
+        assert_eq!(sd.gpu_drift.as_ref().unwrap().driver_after.as_deref(), Some("565.10.00"));
+        assert_eq!(sd.env_drifts.len(), 1);
+        assert!(sd.env_drifts[0].secret_changed);
+    }
+}
