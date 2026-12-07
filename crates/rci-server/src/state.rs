@@ -29,14 +29,39 @@ pub struct ActiveRun {
     pub _pipeline_digest: String,
 }
 
+/// Default upper bound (10 minutes) on how long a redispatch is held on a busy runner
+/// waiting for a cancelled attempt's terminal report before releasing anyway.
+pub const DEFAULT_CANCEL_HOLD_MAX_SECS: u64 = 600;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelHold {
+    /// Timestamp (ns) when the stop command was delivered to the runner (`None` while still
+    /// queued in `pending_stops`).
+    pub delivered_at_ns: Option<u64>,
+    /// Optional per-step timeout (ns) from `StepSpec::timeout_ms`. When set (> 0),
+    /// the effective hold cap is `min(step_timeout_ns, cancel_hold_max_ns)`.
+    pub step_timeout_ns: Option<u64>,
+}
+
+impl CancelHold {
+    pub fn effective_cap_ns(&self, max_hold_ns: u64) -> u64 {
+        match self.step_timeout_ns {
+            Some(t) if t > 0 => t.min(max_hold_ns),
+            _ => max_hold_ns,
+        }
+    }
+}
+
 pub struct BrokerQueues {
     pub pending_dispatches: HashMap<String, VecDeque<DispatchedStepAssignment>>,
     pub pending_stops: HashMap<String, VecDeque<StopStepCommand>>,
-    /// Tracks `(runner_id, run_id, step_id) -> stop_delivered` while a stop/cancel is pending
+    /// Tracks `(runner_id, run_id, step_id) -> CancelHold` while a stop/cancel is pending
     /// or executing on that runner. While present, new dispatches of the same `(run_id, step_id)`
     /// to that runner are held so old runners (which key their stop map by `(run_id, step_id)`
     /// without attempt) cannot cancel the newly dispatched attempt when the old attempt exits.
-    pub cancelling_steps: HashMap<(String, String, String), bool>,
+    pub cancelling_steps: HashMap<(String, String, String), CancelHold>,
+    /// Upper bound (ns) on how long a delivered cancel hold can block redispatch on a busy runner.
+    pub cancel_hold_max_ns: u64,
 }
 
 impl BrokerQueues {
@@ -45,13 +70,22 @@ impl BrokerQueues {
             pending_dispatches: HashMap::new(),
             pending_stops: HashMap::new(),
             cancelling_steps: HashMap::new(),
+            cancel_hold_max_ns: DEFAULT_CANCEL_HOLD_MAX_SECS.saturating_mul(1_000_000_000),
         }
     }
 
-    pub fn enqueue_stop(&mut self, runner_id: String, cmd: StopStepCommand) {
+    pub fn enqueue_stop(
+        &mut self,
+        runner_id: String,
+        cmd: StopStepCommand,
+        step_timeout_ns: Option<u64>,
+    ) {
         self.cancelling_steps.insert(
             (runner_id.clone(), cmd.run_id.clone(), cmd.step_id.clone()),
-            false,
+            CancelHold {
+                delivered_at_ns: None,
+                step_timeout_ns,
+            },
         );
         self.pending_stops
             .entry(runner_id)
@@ -94,17 +128,43 @@ impl BrokerQueues {
     ///
     /// Never returns a `StopStepCommand` and a `DispatchedStepAssignment` for the same
     /// `(run_id, step_id)` to the same runner in one poll reply, and holds any redispatch of
-    /// `(run_id, step_id)` on `runner_id` until either the old attempt reports terminal or the
-    /// stop was delivered in a prior poll and the runner now reports `active_steps == 0`.
+    /// `(run_id, step_id)` on `runner_id` until one of:
+    /// - the old attempt reports terminal (`mark_step_terminal`),
+    /// - the stop was delivered in a prior poll and the runner now reports `active_steps == 0`, or
+    /// - the stop was delivered in a prior poll and `min(step_timeout, cancel_hold_max)` has elapsed.
     pub fn drain_for_heartbeat(
         &mut self,
         runner_id: &str,
         reported_active_steps: u32,
+        now_ns: u64,
     ) -> (Vec<DispatchedStepAssignment>, Vec<StopStepCommand>) {
-        if reported_active_steps == 0 {
-            self.cancelling_steps
-                .retain(|(rid, _, _), delivered| !(rid == runner_id && *delivered));
-        }
+        let max_hold_ns = self.cancel_hold_max_ns;
+        self.cancelling_steps.retain(|(rid, run_id, step_id), hold| {
+            if rid != runner_id {
+                return true;
+            }
+            let Some(delivered_ns) = hold.delivered_at_ns else {
+                return true;
+            };
+            if reported_active_steps == 0 {
+                return false;
+            }
+            let cap_ns = hold.effective_cap_ns(max_hold_ns);
+            let elapsed_ns = now_ns.saturating_sub(delivered_ns);
+            if elapsed_ns >= cap_ns {
+                tracing::warn!(
+                    runner_id = %rid,
+                    run_id = %run_id,
+                    step_id = %step_id,
+                    elapsed_secs = elapsed_ns / 1_000_000_000,
+                    cap_secs = cap_ns / 1_000_000_000,
+                    reported_active_steps,
+                    "releasing expired cancel hold on busy runner"
+                );
+                return false;
+            }
+            true
+        });
 
         let stop_steps: Vec<StopStepCommand> = self
             .pending_stops
@@ -113,13 +173,21 @@ impl BrokerQueues {
             .unwrap_or_default();
 
         for stop in &stop_steps {
+            let key = (
+                runner_id.to_string(),
+                stop.run_id.clone(),
+                stop.step_id.clone(),
+            );
+            let step_timeout_ns = self
+                .cancelling_steps
+                .get(&key)
+                .and_then(|h| h.step_timeout_ns);
             self.cancelling_steps.insert(
-                (
-                    runner_id.to_string(),
-                    stop.run_id.clone(),
-                    stop.step_id.clone(),
-                ),
-                true,
+                key,
+                CancelHold {
+                    delivered_at_ns: Some(now_ns),
+                    step_timeout_ns,
+                },
             );
         }
 
@@ -159,6 +227,10 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    pub fn set_cancel_hold_max_secs(&self, secs: u64) {
+        self.broker.lock().unwrap().cancel_hold_max_ns = secs.saturating_mul(1_000_000_000);
+    }
+
     pub fn initialize_data_dir(data_dir: &Path, passphrase: Option<&str>) -> Result<String> {
         std::fs::create_dir_all(data_dir)?;
         std::fs::create_dir_all(data_dir.join("backups"))?;
@@ -656,7 +728,11 @@ impl ServerState {
                     reason,
                 } => {
                     if let Some(rid) = runner_id {
-                        let attempt = graph.nodes.get(&step_id).map(|n| n.attempt);
+                        let node = graph.nodes.get(&step_id);
+                        let attempt = node.map(|n| n.attempt);
+                        let step_timeout_ns = node
+                            .and_then(|n| n.spec.timeout_ms)
+                            .map(|ms| ms.saturating_mul(1_000_000));
                         broker.enqueue_stop(
                             rid,
                             StopStepCommand {
@@ -666,6 +742,7 @@ impl ServerState {
                                 reason,
                                 graceful: true,
                             },
+                            step_timeout_ns,
                         );
                     }
                 }
@@ -676,8 +753,11 @@ impl ServerState {
                     reason,
                 } => {
                     if let Some(rid) = runner_id {
-                        let target_attempt =
-                            attempt.or_else(|| graph.nodes.get(&step_id).map(|n| n.attempt));
+                        let node = graph.nodes.get(&step_id);
+                        let target_attempt = attempt.or_else(|| node.map(|n| n.attempt));
+                        let step_timeout_ns = node
+                            .and_then(|n| n.spec.timeout_ms)
+                            .map(|ms| ms.saturating_mul(1_000_000));
                         let mut removed_undelivered = false;
                         if let Some(q) = broker.pending_dispatches.get_mut(&rid) {
                             let before = q.len();
@@ -701,6 +781,7 @@ impl ServerState {
                                     reason,
                                     graceful: false,
                                 },
+                                step_timeout_ns,
                             );
                         }
                     }
@@ -945,6 +1026,12 @@ impl ServerState {
                                 *attempt,
                             ));
                         if !skip_unpolled {
+                            let step_timeout_ns = active
+                                .graph
+                                .nodes
+                                .get(step_id)
+                                .and_then(|n| n.spec.timeout_ms)
+                                .map(|ms| ms.saturating_mul(1_000_000));
                             broker.enqueue_stop(
                                 lost_runner_id.clone(),
                                 StopStepCommand {
@@ -956,6 +1043,7 @@ impl ServerState {
                                     ),
                                     graceful: false,
                                 },
+                                step_timeout_ns,
                             );
                         }
                     }
@@ -1144,6 +1232,12 @@ impl ServerState {
                         }),
                     )?;
                     {
+                        let step_timeout_ns = active
+                            .graph
+                            .nodes
+                            .get(step_id)
+                            .and_then(|n| n.spec.timeout_ms)
+                            .map(|ms| ms.saturating_mul(1_000_000));
                         let mut broker = self.broker.lock().unwrap();
                         broker.enqueue_stop(
                             notice.runner_id.clone(),
@@ -1154,6 +1248,7 @@ impl ServerState {
                                 reason: notice.reason.clone(),
                                 graceful: true,
                             },
+                            step_timeout_ns,
                         );
                     }
                     requeued_steps.push((run_id.clone(), step_id.clone()));
@@ -2201,5 +2296,212 @@ mod tests {
         // Late Started for npm attempt 1 from A is rejected as stale
         let s = send_ev(&run2, "npm", 1, NodeEvent::Started);
         assert_eq!(s.nodes["npm"].state, NodeState::Pending);
+    }
+
+    #[test]
+    fn cancel_hold_expires_after_min_of_step_timeout_and_configured_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let t0 = now_ns();
+        let timeout_ns = 60_000_000_000u64;
+        let rid = "rn_linux_x86_64_busy";
+        let mut runner = test_runner(rid, "linux", "x86_64", t0);
+        runner.max_concurrent_steps = 4;
+        state.store.upsert_runner(&runner).unwrap();
+
+        // Case 1: step timeout (5s) is shorter than default 10m cap -> releases after 5s even while runner stays busy
+        let toml_short = r#"
+            [pipeline]
+            name = "hold-short"
+            schema_version = 1
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            timeout_ms = 5000
+            retries = 1
+            exec = ["true"]
+        "#;
+        let (run1, _, _, _) = state
+            .create_run(toml_short, "test", None, None, BTreeMap::new())
+            .unwrap();
+        state.broker.lock().unwrap().pending_dispatches.clear();
+        review_ev(&state, rid, &run1, "build", 1, NodeEvent::Started);
+        state
+            .reap_stale_runners(t0 + timeout_ns + 1_000_000_000, timeout_ns)
+            .unwrap();
+
+        // Runner reconnects still busy with another step (`active_steps = 1`); tick dispatches attempt 2
+        let mut online_again = runner.clone();
+        online_again.last_heartbeat_ns = t0 + timeout_ns + 2_000_000_000;
+        online_again.active_steps = 1;
+        state
+            .store
+            .record_runner_heartbeat(&mut online_again)
+            .unwrap();
+        state.tick_frontiers().unwrap();
+
+        let t_deliver = t0 + timeout_ns + 2_000_000_000;
+        let (d1, s1) = state
+            .broker
+            .lock()
+            .unwrap()
+            .drain_for_heartbeat(rid, 1, t_deliver);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].attempt, Some(1));
+        assert!(d1.is_empty(), "attempt 2 must be held while stop is delivered");
+
+        // Just before 5s step timeout (still busy, no terminal event): still held
+        let (d2, s2) = state
+            .broker
+            .lock()
+            .unwrap()
+            .drain_for_heartbeat(rid, 1, t_deliver + 4_999_000_000);
+        assert!(s2.is_empty());
+        assert!(d2.is_empty());
+
+        // At 5s step timeout (still busy): hold expires and attempt 2 releases
+        let (d3, s3) = state
+            .broker
+            .lock()
+            .unwrap()
+            .drain_for_heartbeat(rid, 1, t_deliver + 5_000_000_000);
+        assert!(s3.is_empty());
+        assert_eq!(d3.len(), 1);
+        assert_eq!(d3[0].run_id, run1);
+        assert_eq!(d3[0].step_id, "build");
+        assert_eq!(d3[0].attempt, 2);
+        review_ev(&state, rid, &run1, "build", 2, NodeEvent::Started);
+        review_ev(
+            &state,
+            rid,
+            &run1,
+            "build",
+            2,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 10,
+            },
+        );
+
+        // Case 2: configured cap (30s) is shorter than step timeout (120s) -> releases at 30s
+        state.set_cancel_hold_max_secs(30);
+        let toml_long = r#"
+            [pipeline]
+            name = "hold-cap"
+            schema_version = 1
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            timeout_ms = 120000
+            retries = 1
+            exec = ["true"]
+        "#;
+        let t2 = t_deliver + 10_000_000_000;
+        online_again.last_heartbeat_ns = t2;
+        state
+            .store
+            .record_runner_heartbeat(&mut online_again)
+            .unwrap();
+        let (run2, _, _, _) = state
+            .create_run(toml_long, "test", None, None, BTreeMap::new())
+            .unwrap();
+        state.broker.lock().unwrap().pending_dispatches.clear();
+        review_ev(&state, rid, &run2, "build", 1, NodeEvent::Started);
+        state
+            .reap_stale_runners(t2 + timeout_ns + 1_000_000_000, timeout_ns)
+            .unwrap();
+        let t_deliver2 = t2 + timeout_ns + 2_000_000_000;
+        online_again.last_heartbeat_ns = t_deliver2;
+        state
+            .store
+            .record_runner_heartbeat(&mut online_again)
+            .unwrap();
+        state.tick_frontiers().unwrap();
+
+        let (d1, s1) = state
+            .broker
+            .lock()
+            .unwrap()
+            .drain_for_heartbeat(rid, 1, t_deliver2);
+        assert_eq!(s1.len(), 1);
+        assert!(d1.is_empty());
+
+        let (d2, _) = state
+            .broker
+            .lock()
+            .unwrap()
+            .drain_for_heartbeat(rid, 1, t_deliver2 + 29_000_000_000);
+        assert!(d2.is_empty());
+
+        let (d3, _) = state
+            .broker
+            .lock()
+            .unwrap()
+            .drain_for_heartbeat(rid, 1, t_deliver2 + 30_000_000_000);
+        assert_eq!(d3.len(), 1);
+        assert_eq!(d3[0].run_id, run2);
+        assert_eq!(d3[0].step_id, "build");
+        assert_eq!(d3[0].attempt, 2);
+        review_ev(&state, rid, &run2, "build", 2, NodeEvent::Started);
+        review_ev(
+            &state,
+            rid,
+            &run2,
+            "build",
+            2,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 10,
+            },
+        );
+
+        // Case 3: cap = 0 still never returns stop + dispatch in the same poll reply; releases on next poll
+        state.set_cancel_hold_max_secs(0);
+        let toml_notimeout = r#"
+            [pipeline]
+            name = "hold-zero"
+            schema_version = 1
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            retries = 1
+            exec = ["true"]
+        "#;
+        let t3 = t_deliver2 + 40_000_000_000;
+        online_again.last_heartbeat_ns = t3;
+        state
+            .store
+            .record_runner_heartbeat(&mut online_again)
+            .unwrap();
+        let (run3, _, _, _) = state
+            .create_run(toml_notimeout, "test", None, None, BTreeMap::new())
+            .unwrap();
+        state.broker.lock().unwrap().pending_dispatches.clear();
+        review_ev(&state, rid, &run3, "build", 1, NodeEvent::Started);
+        state
+            .reap_stale_runners(t3 + timeout_ns + 1_000_000_000, timeout_ns)
+            .unwrap();
+        let t_deliver3 = t3 + timeout_ns + 2_000_000_000;
+        online_again.last_heartbeat_ns = t_deliver3;
+        state
+            .store
+            .record_runner_heartbeat(&mut online_again)
+            .unwrap();
+        state.tick_frontiers().unwrap();
+
+        let (d1, s1) = state
+            .broker
+            .lock()
+            .unwrap()
+            .drain_for_heartbeat(rid, 1, t_deliver3);
+        assert_eq!(s1.len(), 1);
+        assert!(d1.is_empty());
+
+        let (d2, s2) = state
+            .broker
+            .lock()
+            .unwrap()
+            .drain_for_heartbeat(rid, 1, t_deliver3 + 1);
+        assert!(s2.is_empty());
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].run_id, run3);
+        assert_eq!(d2[0].attempt, 2);
     }
 }

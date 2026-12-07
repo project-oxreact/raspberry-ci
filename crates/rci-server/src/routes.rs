@@ -795,7 +795,7 @@ async fn broker_heartbeat(
 
     let mut broker = state.broker.lock().unwrap();
     let (dispatches, stop_steps) =
-        broker.drain_for_heartbeat(&runner_id, req.runner.active_steps);
+        broker.drain_for_heartbeat(&runner_id, req.runner.active_steps, now);
 
     Json(RunnerPollResponse {
         dispatches,
