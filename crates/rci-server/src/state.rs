@@ -608,11 +608,8 @@ impl ServerState {
             }),
         )?;
         if matches!(status, RunnerStatus::Cordoned | RunnerStatus::Draining) {
-            {
-                let mut broker = self.broker.lock().unwrap();
-                broker.pending_dispatches.remove(runner_id);
-            }
-            let reason_str = reason.unwrap_or_else(|| format!("runner `{runner_id}` cordoned/draining"));
+            let reason_str =
+                reason.unwrap_or_else(|| format!("runner `{runner_id}` cordoned/draining"));
             self.restart_idle_pinned_groups_for_runner(runner_id, &reason_str, now)?;
         }
         Ok(updated)
@@ -636,6 +633,26 @@ impl ServerState {
                 .graph
                 .restart_idle_pinned_groups_for_runner(runner_id, reason, &mut runners, now);
             if !out.actions.is_empty() || !out.decisions.is_empty() {
+                // Remove only unpolled dispatches on `runner_id` for steps that were actually reset
+                // (never drop unrelated unpinned or still-running-group dispatches).
+                {
+                    let mut broker = self.broker.lock().unwrap();
+                    if let Some(q) = broker.pending_dispatches.get_mut(runner_id) {
+                        q.retain(|d| {
+                            if d.run_id != *run_id {
+                                return true;
+                            }
+                            active.graph.nodes.get(&d.step_id).is_some_and(|n| {
+                                n.state == NodeState::Dispatched
+                                    && n.assigned_runner.as_deref() == Some(runner_id)
+                                    && n.attempt == d.attempt
+                            })
+                        });
+                        if q.is_empty() {
+                            broker.pending_dispatches.remove(runner_id);
+                        }
+                    }
+                }
                 self.record_decisions(run_id, out.decisions)?;
                 self.enqueue_actions(&active.graph, &active.pipeline_env, out.actions)?;
                 let snap = active.graph.snapshot();
@@ -943,10 +960,6 @@ impl ServerState {
 
         let mut requeued_steps = Vec::new();
         if notice.kind == InterruptKind::RebalanceRecommendation {
-            {
-                let mut broker = self.broker.lock().unwrap();
-                broker.pending_dispatches.remove(&notice.runner_id);
-            }
             self.restart_idle_pinned_groups_for_runner(&notice.runner_id, &notice.reason, now)?;
         }
         if notice.kind == InterruptKind::SpotInterruption {
@@ -1871,5 +1884,55 @@ mod tests {
         assert_eq!(current.active_steps, 1);
         assert_eq!(current.status, RunnerStatus::Cordoned);
         assert_eq!(current.admin_status, Some(RunnerStatus::Cordoned));
+    }
+
+    #[test]
+    fn r2_cordon_preserves_unpolled_dispatch_of_unpinned_and_targetless_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let now = now_ns();
+        let a = "rn_linux_x86_64_a";
+        let mut ra = test_runner(a, "linux", "x86_64", now);
+        ra.max_concurrent_steps = 4;
+        state.store.upsert_runner(&ra).unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "optout"
+            schema_version = 1
+            [step.shard]
+            target = { os = "linux", arch = "x86_64" }
+            affinity = "none"
+            exec = ["true"]
+            [step.targetless]
+            exec = ["true"]
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        // Operator cordons A before A's next poll
+        state
+            .update_runner_status_audited(a, RunnerStatus::Cordoned, "operator", None)
+            .unwrap();
+
+        // Both unpinned dispatched steps MUST stay queued for A so A picks them up on its next poll
+        let pending_steps: Vec<String> = state
+            .broker
+            .lock()
+            .unwrap()
+            .pending_dispatches
+            .get(a)
+            .map(|q| q.iter().map(|d| d.step_id.clone()).collect())
+            .unwrap_or_default();
+        assert_eq!(pending_steps.len(), 2);
+        assert!(pending_steps.contains(&"shard".to_string()));
+        assert!(pending_steps.contains(&"targetless".to_string()));
+
+        let s = state.store.get_run_snapshot(&run_id).unwrap();
+        assert_eq!(s.nodes["shard"].state, NodeState::Dispatched);
+        assert_eq!(s.nodes["shard"].assigned_runner.as_deref(), Some(a));
+        assert_eq!(s.nodes["targetless"].state, NodeState::Dispatched);
+        assert_eq!(s.nodes["targetless"].assigned_runner.as_deref(), Some(a));
     }
 }
