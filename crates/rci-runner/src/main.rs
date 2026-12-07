@@ -201,12 +201,15 @@ async fn run_daemon(
         .try_into()
         .map_err(|_| anyhow::anyhow!("invalid runner signing key"))?;
     let signer = LedgerSigner::from_bytes(&key_bytes);
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()?;
     let target = TargetTuple::host();
     let caps = detect_host_supervision_caps();
     let active_steps = Arc::new(AtomicU32::new(0));
     let spot_interrupted = Arc::new(AtomicBool::new(false));
-    let stop_map: Arc<Mutex<HashMap<(String, String), oneshot::Sender<String>>>> =
+    let stop_map: Arc<Mutex<HashMap<(String, String, u32), oneshot::Sender<String>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let work_dir = work_root.unwrap_or_else(|| state_dir.join("work"));
     std::fs::create_dir_all(&work_dir)?;
@@ -324,8 +327,22 @@ async fn run_daemon(
         {
             last_contact_epoch.store(now_s, Ordering::Relaxed);
             for stop in poll.stop_steps {
-                if let Some(tx) = stop_map.lock().await.remove(&(stop.run_id, stop.step_id)) {
-                    let _ = tx.send(stop.reason);
+                let mut map = stop_map.lock().await;
+                if let Some(att) = stop.attempt {
+                    if let Some(tx) = map.remove(&(stop.run_id, stop.step_id, att)) {
+                        let _ = tx.send(stop.reason);
+                    }
+                } else {
+                    let keys: Vec<(String, String, u32)> = map
+                        .keys()
+                        .filter(|(r, s, _)| *r == stop.run_id && *s == stop.step_id)
+                        .cloned()
+                        .collect();
+                    for k in keys {
+                        if let Some(tx) = map.remove(&k) {
+                            let _ = tx.send(stop.reason.clone());
+                        }
+                    }
                 }
             }
 
@@ -337,7 +354,7 @@ async fn run_daemon(
                 stop_map
                     .lock()
                     .await
-                    .insert((run_id.clone(), step_id.clone()), stop_tx);
+                    .insert((run_id.clone(), step_id.clone(), attempt), stop_tx);
                 active_steps.fetch_add(1, Ordering::Relaxed);
                 last_busy_epoch.store(epoch_secs(), Ordering::Relaxed);
 
@@ -495,7 +512,10 @@ async fn run_daemon(
                     }
 
                     active_counter.fetch_sub(1, Ordering::Relaxed);
-                    stop_map_cleanup.lock().await.remove(&(run_id, step_id));
+                    stop_map_cleanup
+                        .lock()
+                        .await
+                        .remove(&(run_id, step_id, attempt));
                 });
 
                 tokio::spawn(async move {

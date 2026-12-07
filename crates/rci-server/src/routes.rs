@@ -1141,4 +1141,86 @@ mod tests {
             Some("rn_linux_x86_64_b")
         );
     }
+
+    #[tokio::test]
+    async fn http_false_reap_cancels_old_attempt_on_reconnect_and_redispatches_new_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let app = build_router(state.clone());
+
+        let t0 = 1_000_000_000_000u64;
+        let timeout_ns = 300 * 1_000_000_000u64;
+        let rid = "rn_linux_x86_64_flaky";
+        state.store.upsert_runner(&sample_runner(rid, t0)).unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "false-reap"
+            schema_version = 1
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "build"]
+            retries = 1
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        // Runner starts attempt 1
+        let start_req = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/events")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerStepEventReport {
+                    runner_id: rid.to_string(),
+                    cert_fingerprint: "sha256:test".to_string(),
+                    run_id: run_id.clone(),
+                    step_id: "build".to_string(),
+                    attempt: 1,
+                    event: rci_core::frontier::NodeEvent::Started,
+                    manifest: None,
+                    gpu_binding: None,
+                    emitted_subgraph_toml: None,
+                    signature: String::new(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(start_req).await.unwrap().status(), StatusCode::OK);
+
+        // Temporary partition -> server reaps runner, queues targeted cancel for attempt 1,
+        // and re-admits `build` to Frontier (since retries = 1).
+        state
+            .reap_stale_runners(t0 + timeout_ns + 1_000_000_000, timeout_ns)
+            .unwrap();
+
+        // Runner reconnects via HTTP /v1/broker/heartbeat: it must receive BOTH:
+        // - a stop command targeting attempt 1 (cancelling the old process)
+        // - a fresh dispatch for attempt 2
+        let hb_req = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: sample_runner(rid, now_ns()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let hb_resp = app.clone().oneshot(hb_req).await.unwrap();
+        assert_eq!(hb_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(hb_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let poll: RunnerPollResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(poll.stop_steps.len(), 1);
+        assert_eq!(poll.stop_steps[0].step_id, "build");
+        assert_eq!(poll.stop_steps[0].attempt, Some(1));
+        assert_eq!(poll.dispatches.len(), 1);
+        assert_eq!(poll.dispatches[0].step_id, "build");
+        assert_eq!(poll.dispatches[0].attempt, 2);
+    }
 }

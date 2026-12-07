@@ -536,6 +536,7 @@ impl ServerState {
                     reason,
                 } => {
                     if let Some(rid) = runner_id {
+                        let attempt = graph.nodes.get(&step_id).map(|n| n.attempt);
                         broker
                             .pending_stops
                             .entry(rid)
@@ -543,6 +544,7 @@ impl ServerState {
                             .push_back(StopStepCommand {
                                 run_id: graph.run_id.clone(),
                                 step_id,
+                                attempt,
                                 reason,
                                 graceful: true,
                             });
@@ -554,6 +556,7 @@ impl ServerState {
                     reason,
                 } => {
                     if let Some(rid) = runner_id {
+                        let attempt = graph.nodes.get(&step_id).map(|n| n.attempt);
                         broker
                             .pending_stops
                             .entry(rid)
@@ -561,6 +564,7 @@ impl ServerState {
                             .push_back(StopStepCommand {
                                 run_id: graph.run_id.clone(),
                                 step_id,
+                                attempt,
                                 reason,
                                 graceful: false,
                             });
@@ -748,12 +752,12 @@ impl ServerState {
             return Ok(marked_offline);
         }
 
-        // Drop unpolled dispatches/stops targeted at now-offline runners
+        // Drop unpolled dispatches targeted at now-offline runners (keep pending_stops so
+        // if a partitioned runner reconnects it still receives cancellation for old attempts).
         {
             let mut broker = self.broker.lock().unwrap();
             for rid in &marked_offline {
                 broker.pending_dispatches.remove(rid);
-                broker.pending_stops.remove(rid);
             }
         }
 
@@ -769,21 +773,45 @@ impl ServerState {
                     .affinity_pins
                     .values()
                     .any(|rid| rid == lost_runner_id);
-                let has_active_node = active.graph.nodes.values().any(|n| {
-                    n.assigned_runner.as_deref() == Some(lost_runner_id.as_str())
-                        && matches!(
-                            n.state,
-                            NodeState::Dispatched
-                                | NodeState::Running
-                                | NodeState::Ready
-                                | NodeState::Stopping
-                        )
-                });
-                if !has_pin && !has_active_node {
+                let active_on_lost: Vec<(String, u32)> = active
+                    .graph
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        n.assigned_runner.as_deref() == Some(lost_runner_id.as_str())
+                            && matches!(
+                                n.state,
+                                NodeState::Dispatched
+                                    | NodeState::Running
+                                    | NodeState::Ready
+                                    | NodeState::Stopping
+                            )
+                    })
+                    .map(|n| (n.id.clone(), n.attempt))
+                    .collect();
+                if !has_pin && active_on_lost.is_empty() {
                     continue;
                 }
 
                 let reason = format!("runner `{lost_runner_id}` missed heartbeats");
+                // Queue targeted attempt cancellations so if this runner was only partitioned
+                // and reconnects, it stops the superseded attempt instead of double-executing.
+                if !active_on_lost.is_empty() {
+                    let mut broker = self.broker.lock().unwrap();
+                    let stops = broker
+                        .pending_stops
+                        .entry(lost_runner_id.clone())
+                        .or_default();
+                    for (step_id, attempt) in &active_on_lost {
+                        stops.push_back(StopStepCommand {
+                            run_id: run_id.clone(),
+                            step_id: step_id.clone(),
+                            attempt: Some(*attempt),
+                            reason: format!("{reason}; cancelling superseded attempt {attempt}"),
+                            graceful: false,
+                        });
+                    }
+                }
                 self.store.append_audit_event(
                     &self.signer,
                     run_id,
@@ -932,7 +960,7 @@ impl ServerState {
                     .affinity_pins
                     .values()
                     .any(|rid| rid == &notice.runner_id);
-                let affected: Vec<String> = active
+                let affected: Vec<(String, u32)> = active
                     .graph
                     .nodes
                     .values()
@@ -946,14 +974,14 @@ impl ServerState {
                                     | NodeState::Stopping
                             )
                     })
-                    .map(|n| n.id.clone())
+                    .map(|n| (n.id.clone(), n.attempt))
                     .collect();
 
                 if !has_pin && affected.is_empty() {
                     continue;
                 }
 
-                for step_id in &affected {
+                for (step_id, attempt) in &affected {
                     self.store.append_audit_event(
                         &self.signer,
                         run_id,
@@ -981,6 +1009,7 @@ impl ServerState {
                             .push_back(StopStepCommand {
                                 run_id: run_id.clone(),
                                 step_id: step_id.clone(),
+                                attempt: Some(*attempt),
                                 reason: notice.reason.clone(),
                                 graceful: true,
                             });

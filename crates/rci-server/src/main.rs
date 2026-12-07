@@ -51,7 +51,7 @@ enum Commands {
         #[arg(long)]
         base_workspace: Option<PathBuf>,
         /// Mark a runner offline if no heartbeat is received within this many seconds.
-        #[arg(long, env = "RCI_HEARTBEAT_TIMEOUT_SECS", default_value_t = 60)]
+        #[arg(long, env = "RCI_HEARTBEAT_TIMEOUT_SECS", default_value_t = 300)]
         heartbeat_timeout_secs: u64,
         /// Optional TOML configuration enabling elastic AWS EC2 Spot overflow runners (off by default).
         #[arg(long, env = "RCI_ELASTIC_CONFIG")]
@@ -192,7 +192,7 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
         let runner_id = new_runner_id(&target.os, &target.arch, "embedded");
         let caps = detect_host_supervision_caps();
         let active_steps = Arc::new(AtomicU32::new(0));
-        let stop_map: Arc<Mutex<HashMap<(String, String), oneshot::Sender<String>>>> =
+        let stop_map: Arc<Mutex<HashMap<(String, String, u32), oneshot::Sender<String>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let work_dir = state.data_dir.join("work");
         let _ = std::fs::create_dir_all(&work_dir);
@@ -248,8 +248,22 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
             };
 
             for stop in stops {
-                if let Some(tx) = stop_map.lock().await.remove(&(stop.run_id, stop.step_id)) {
-                    let _ = tx.send(stop.reason);
+                let mut map = stop_map.lock().await;
+                if let Some(att) = stop.attempt {
+                    if let Some(tx) = map.remove(&(stop.run_id, stop.step_id, att)) {
+                        let _ = tx.send(stop.reason);
+                    }
+                } else {
+                    let keys: Vec<(String, String, u32)> = map
+                        .keys()
+                        .filter(|(r, s, _)| *r == stop.run_id && *s == stop.step_id)
+                        .cloned()
+                        .collect();
+                    for k in keys {
+                        if let Some(tx) = map.remove(&k) {
+                            let _ = tx.send(stop.reason.clone());
+                        }
+                    }
                 }
             }
 
@@ -261,7 +275,7 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
                 stop_map
                     .lock()
                     .await
-                    .insert((run_id.clone(), step_id.clone()), stop_tx);
+                    .insert((run_id.clone(), step_id.clone(), attempt), stop_tx);
                 active_steps.fetch_add(1, Ordering::Relaxed);
 
                 let ctx = Arc::new(StepExecContext {
@@ -376,7 +390,10 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
                         }
                     }
                     active_counter.fetch_sub(1, Ordering::Relaxed);
-                    stop_cleanup.lock().await.remove(&(run_id, step_id));
+                    stop_cleanup
+                        .lock()
+                        .await
+                        .remove(&(run_id, step_id, attempt));
                 });
 
                 tokio::spawn(async move {

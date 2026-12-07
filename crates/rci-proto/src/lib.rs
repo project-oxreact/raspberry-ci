@@ -123,6 +123,9 @@ pub struct DispatchedStepAssignment {
 pub struct StopStepCommand {
     pub run_id: String,
     pub step_id: String,
+    /// Optional attempt number so cancelling a superseded attempt never kills a newer attempt.
+    #[serde(default)]
+    pub attempt: Option<u32>,
     pub reason: String,
     pub graceful: bool,
 }
