@@ -1182,4 +1182,138 @@ mod tests {
             Some("rn_linux_x86_64_b")
         );
     }
+
+    #[test]
+    fn r2_cordon_idle_group_requeues_running_optout_step_on_same_runner() {
+        let toml = r#"
+            [pipeline]
+            name = "mix"
+            schema_version = 1
+
+            [step.a]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+
+            [step.b]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.b.dependencies]
+            requires = ["a"]
+
+            [step.other]
+            target = { os = "linux", arch = "x86_64" }
+            affinity = "other"
+            exec = ["sleep", "100"]
+
+            [step.shard]
+            target = { os = "linux", arch = "x86_64" }
+            affinity = "none"
+            exec = ["sleep", "100"]
+            [step.shard.resources]
+            gpu = 1
+            gpu_api = "vulkan"
+            gpu_exclusive = true
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_m", &spec, &BTreeMap::new(), 1).unwrap();
+        let gpu0 = GpuDevice {
+            device_id: "pci:0".to_string(),
+            index: 0,
+            vendor: GpuVendor::Amd,
+            model: "RX".to_string(),
+            driver: "mesa".to_string(),
+            vram_total_bytes: 8 << 30,
+            vram_free_bytes: 8 << 30,
+            supported_apis: vec![GpuApi::Vulkan],
+        };
+        let mut ra = make_runner("rn_linux_x86_64_a", "linux", "x86_64", vec![gpu0]);
+        ra.max_concurrent_steps = 4;
+        let mut rb = make_runner("rn_linux_x86_64_b", "linux", "x86_64", vec![]);
+        rb.max_concurrent_steps = 4;
+        rb.status = RunnerStatus::Offline; // only A online initially
+        let mut runners = vec![ra, rb];
+
+        graph.try_dispatch_frontier(&mut runners, 10);
+        graph
+            .on_node_event("shard", NodeEvent::Started, &mut runners, 11)
+            .unwrap();
+        graph
+            .on_node_event("other", NodeEvent::Started, &mut runners, 11)
+            .unwrap();
+        graph
+            .on_node_event("a", NodeEvent::Started, &mut runners, 11)
+            .unwrap();
+        graph
+            .on_node_event(
+                "a",
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 1,
+                },
+                &mut runners,
+                12,
+            )
+            .unwrap();
+        // b is now Dispatched (attempt 1) to A; shard (opt-out + GPU) and other (separate group) are Running on A
+        assert_eq!(graph.nodes["b"].state, NodeState::Dispatched);
+        assert_eq!(
+            graph.nodes["b"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_a")
+        );
+        assert_eq!(graph.nodes["shard"].assigned_gpus, vec!["pci:0".to_string()]);
+        assert!(graph
+            .active_leases
+            .iter()
+            .any(|l| l.step_id == "shard" && l.device_id == "pci:0"));
+
+        // Operator cordons A while B comes online
+        runners[0].status = RunnerStatus::Cordoned;
+        runners[1].status = RunnerStatus::Online;
+        let out = graph.restart_idle_pinned_groups_for_runner(
+            "rn_linux_x86_64_a",
+            "cordon",
+            &mut runners,
+            13,
+        );
+
+        // Idle group (a -> b) restarted on B, and CancelStep emitted for reset Dispatched step b (attempt 1)
+        assert_eq!(graph.nodes["a"].state, NodeState::Dispatched);
+        assert_eq!(
+            graph.nodes["a"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_b")
+        );
+        assert_eq!(graph.nodes["b"].state, NodeState::Pending);
+        assert!(out.actions.iter().any(|act| matches!(
+            act,
+            SchedulerAction::CancelStep {
+                step_id,
+                runner_id: Some(rid),
+                attempt: Some(1),
+                ..
+            } if step_id == "b" && rid == "rn_linux_x86_64_a"
+        )));
+
+        // Running opt-out step `shard` and running sibling group `other` MUST NOT be touched or lose GPU leases
+        assert_eq!(graph.nodes["shard"].state, NodeState::Running);
+        assert_eq!(
+            graph.nodes["shard"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_a")
+        );
+        assert_eq!(graph.nodes["shard"].attempt, 1);
+        assert_eq!(graph.nodes["shard"].assigned_gpus, vec!["pci:0".to_string()]);
+        assert!(graph
+            .active_leases
+            .iter()
+            .any(|l| l.step_id == "shard" && l.device_id == "pci:0"));
+        assert_eq!(graph.nodes["other"].state, NodeState::Running);
+        assert_eq!(
+            graph.nodes["other"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_a")
+        );
+        assert_eq!(graph.nodes["other"].attempt, 1);
+        assert_eq!(
+            graph.affinity_pins.get("other").map(String::as_str),
+            Some("rn_linux_x86_64_a")
+        );
+    }
 }

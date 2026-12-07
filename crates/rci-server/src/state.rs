@@ -559,21 +559,38 @@ impl ServerState {
                 SchedulerAction::CancelStep {
                     step_id,
                     runner_id,
+                    attempt,
                     reason,
                 } => {
                     if let Some(rid) = runner_id {
-                        let attempt = graph.nodes.get(&step_id).map(|n| n.attempt);
-                        broker
-                            .pending_stops
-                            .entry(rid)
-                            .or_default()
-                            .push_back(StopStepCommand {
-                                run_id: graph.run_id.clone(),
-                                step_id,
-                                attempt,
-                                reason,
-                                graceful: false,
+                        let target_attempt =
+                            attempt.or_else(|| graph.nodes.get(&step_id).map(|n| n.attempt));
+                        let mut removed_undelivered = false;
+                        if let Some(q) = broker.pending_dispatches.get_mut(&rid) {
+                            let before = q.len();
+                            q.retain(|d| {
+                                !(d.run_id == graph.run_id
+                                    && d.step_id == step_id
+                                    && target_attempt.is_none_or(|a| d.attempt == a))
                             });
+                            removed_undelivered = q.len() < before;
+                            if q.is_empty() {
+                                broker.pending_dispatches.remove(&rid);
+                            }
+                        }
+                        if !removed_undelivered {
+                            broker
+                                .pending_stops
+                                .entry(rid)
+                                .or_default()
+                                .push_back(StopStepCommand {
+                                    run_id: graph.run_id.clone(),
+                                    step_id,
+                                    attempt: target_attempt,
+                                    reason,
+                                    graceful: false,
+                                });
+                        }
                     }
                 }
             }
@@ -633,26 +650,6 @@ impl ServerState {
                 .graph
                 .restart_idle_pinned_groups_for_runner(runner_id, reason, &mut runners, now);
             if !out.actions.is_empty() || !out.decisions.is_empty() {
-                // Remove only unpolled dispatches on `runner_id` for steps that were actually reset
-                // (never drop unrelated unpinned or still-running-group dispatches).
-                {
-                    let mut broker = self.broker.lock().unwrap();
-                    if let Some(q) = broker.pending_dispatches.get_mut(runner_id) {
-                        q.retain(|d| {
-                            if d.run_id != *run_id {
-                                return true;
-                            }
-                            active.graph.nodes.get(&d.step_id).is_some_and(|n| {
-                                n.state == NodeState::Dispatched
-                                    && n.assigned_runner.as_deref() == Some(runner_id)
-                                    && n.attempt == d.attempt
-                            })
-                        });
-                        if q.is_empty() {
-                            broker.pending_dispatches.remove(runner_id);
-                        }
-                    }
-                }
                 self.record_decisions(run_id, out.decisions)?;
                 self.enqueue_actions(&active.graph, &active.pipeline_env, out.actions)?;
                 let snap = active.graph.snapshot();
@@ -1934,5 +1931,149 @@ mod tests {
         assert_eq!(s.nodes["shard"].assigned_runner.as_deref(), Some(a));
         assert_eq!(s.nodes["targetless"].state, NodeState::Dispatched);
         assert_eq!(s.nodes["targetless"].assigned_runner.as_deref(), Some(a));
+    }
+
+    #[test]
+    fn r2_cordon_pinned_group_with_running_plus_unpolled_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let now = now_ns();
+        let a = "rn_linux_x86_64_a";
+        let b = "rn_linux_x86_64_b";
+        let mut ra = test_runner(a, "linux", "x86_64", now);
+        ra.max_concurrent_steps = 4;
+        state.store.upsert_runner(&ra).unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "par"
+            schema_version = 1
+            [step.checkout]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.rust]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.rust.dependencies]
+            requires = ["checkout"]
+            [step.npm]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.npm.dependencies]
+            requires = ["checkout"]
+        "#;
+        let send_ev = |run_id: &str, step_id: &str, attempt: u32, event: NodeEvent| {
+            review_ev(&state, a, run_id, step_id, attempt, event)
+        };
+
+        // Case 1: rust is Running, npm is Dispatched (already fetched, Started in flight);
+        // cordoning A leaves the group alone, npm's Started succeeds, and rust finishing does not restart while npm runs.
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        send_ev(&run_id, "checkout", 1, NodeEvent::Started);
+        send_ev(
+            &run_id,
+            "checkout",
+            1,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        );
+        // Simulate runner A having polled both rust and npm
+        state.broker.lock().unwrap().pending_dispatches.clear();
+        send_ev(&run_id, "rust", 1, NodeEvent::Started);
+        state
+            .store
+            .upsert_runner(&test_runner(b, "linux", "x86_64", now))
+            .unwrap();
+        state
+            .update_runner_status_audited(a, RunnerStatus::Cordoned, "operator", None)
+            .unwrap();
+
+        let s = send_ev(&run_id, "npm", 1, NodeEvent::Started);
+        assert_eq!(s.nodes["npm"].state, NodeState::Running);
+        assert_eq!(s.nodes["npm"].assigned_runner.as_deref(), Some(a));
+        assert_eq!(s.nodes["rust"].state, NodeState::Running);
+
+        let s = send_ev(
+            &run_id,
+            "rust",
+            1,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        );
+        assert_eq!(s.nodes["checkout"].state, NodeState::Succeeded);
+        assert_eq!(s.nodes["rust"].state, NodeState::Succeeded);
+        assert_eq!(s.nodes["npm"].state, NodeState::Running);
+        assert!(state
+            .broker
+            .lock()
+            .unwrap()
+            .pending_stops
+            .get(a)
+            .is_none_or(|q| q.is_empty()));
+
+        // Case 2: if rust finishes BEFORE npm's Started arrives while A is cordoned, the group restarts on B
+        // and queues a StopStepCommand for npm attempt 1 on A so A cannot double-run npm.
+        state
+            .update_runner_status_audited(a, RunnerStatus::Online, "operator", None)
+            .unwrap();
+        state
+            .update_runner_status_audited(b, RunnerStatus::Offline, "operator", None)
+            .unwrap();
+        let (run2, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        send_ev(&run2, "checkout", 1, NodeEvent::Started);
+        send_ev(
+            &run2,
+            "checkout",
+            1,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        );
+        state.broker.lock().unwrap().pending_dispatches.clear();
+        send_ev(&run2, "rust", 1, NodeEvent::Started);
+        state
+            .update_runner_status_audited(b, RunnerStatus::Online, "operator", None)
+            .unwrap();
+        state
+            .update_runner_status_audited(a, RunnerStatus::Cordoned, "operator", None)
+            .unwrap();
+
+        // rust finishes while npm is still Dispatched (not yet Started) -> group becomes idle on cordoned A
+        let s = send_ev(
+            &run2,
+            "rust",
+            1,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        );
+        assert_eq!(s.nodes["checkout"].state, NodeState::Dispatched);
+        assert_eq!(s.nodes["checkout"].assigned_runner.as_deref(), Some(b));
+        assert_eq!(s.nodes["npm"].state, NodeState::Pending);
+        let stops_a = state
+            .broker
+            .lock()
+            .unwrap()
+            .pending_stops
+            .get(a)
+            .cloned()
+            .unwrap_or_default();
+        assert!(stops_a
+            .iter()
+            .any(|st| st.run_id == run2 && st.step_id == "npm" && st.attempt == Some(1)));
+
+        // Late Started for npm attempt 1 from A is rejected as stale
+        let s = send_ev(&run2, "npm", 1, NodeEvent::Started);
+        assert_eq!(s.nodes["npm"].state, NodeState::Pending);
     }
 }
