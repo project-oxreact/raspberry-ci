@@ -993,4 +993,70 @@ mod tests {
                 .is_some_and(|r| r.contains("no_capable_gpu"))
         );
     }
+
+    #[test]
+    fn review_cordoned_or_removed_pinned_runner_restarts_group_elsewhere() {
+        let toml = r#"
+            [pipeline]
+            name = "cordon"
+            schema_version = 1
+            [step.a]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.b]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.b.dependencies]
+            requires = ["a"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_c", &spec, &BTreeMap::new(), 1).unwrap();
+        let mut runners = vec![
+            make_runner("rn_linux_x86_64_a", "linux", "x86_64", vec![]),
+            make_runner("rn_linux_x86_64_b", "linux", "x86_64", vec![]),
+        ];
+        graph.try_dispatch_frontier(&mut runners, 10);
+        graph
+            .on_node_event("a", NodeEvent::Started, &mut runners, 11)
+            .unwrap();
+        // Runner A is cordoned while step `a` is running; once `a` finishes, the group must not
+        // deadlock waiting on cordoned A — it restarts from root `a` onto online runner B.
+        runners[0].status = RunnerStatus::Cordoned;
+        graph
+            .on_node_event(
+                "a",
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 1,
+                },
+                &mut runners,
+                12,
+            )
+            .unwrap();
+        assert_eq!(
+            graph.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_b")
+        );
+        assert_eq!(graph.nodes["a"].state, NodeState::Dispatched);
+        assert_eq!(
+            graph.nodes["a"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_b")
+        );
+        assert_eq!(graph.nodes["b"].state, NodeState::Pending);
+
+        // If runner B is now removed from `runners` completely and runner C arrives,
+        // try_dispatch_frontier treats missing pinned runner B as lost and restarts on C.
+        runners.retain(|r| r.runner_id != "rn_linux_x86_64_b");
+        runners.push(make_runner("rn_linux_x86_64_c", "linux", "x86_64", vec![]));
+        graph.try_dispatch_frontier(&mut runners, 13);
+        assert_eq!(
+            graph.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_c")
+        );
+        assert_eq!(graph.nodes["a"].state, NodeState::Dispatched);
+        assert_eq!(
+            graph.nodes["a"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_c")
+        );
+    }
 }

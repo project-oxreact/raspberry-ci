@@ -480,6 +480,11 @@ impl RunGraph {
     ) -> FrontierOutcome {
         let mut actions = Vec::new();
         let mut decisions = Vec::new();
+
+        // Detect pinned runners that disappeared or were cordoned/draining with no running steps
+        // in their pinned group, and restart those groups before attempting dispatch.
+        self.reconcile_unavailable_pins(runners, now_ns, &mut actions, &mut decisions);
+
         let frontier_order = self.ordered_frontier();
 
         for step_id in frontier_order {
@@ -974,6 +979,125 @@ impl RunGraph {
         Ok(FrontierOutcome { actions, decisions })
     }
 
+    fn reconcile_unavailable_pins(
+        &mut self,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+        actions: &mut Vec<SchedulerAction>,
+        decisions: &mut Vec<SchedulerDecision>,
+    ) {
+        let pins: Vec<(String, String)> = self
+            .affinity_pins
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        for (key, pinned_id) in pins {
+            let group_has_unfinished = self.nodes.values().any(|n| {
+                !n.state.is_terminal()
+                    && n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+            });
+            if !group_has_unfinished {
+                continue;
+            }
+            let runner_opt = runners.iter().find(|r| r.runner_id == pinned_id);
+            match runner_opt.map(|r| r.status) {
+                None => {
+                    // Pinned runner was removed from the fleet -> treat as lost and restart group
+                    let out = self.handle_runner_loss_without_dispatch(
+                        &pinned_id,
+                        true,
+                        "pinned runner missing from fleet",
+                        runners,
+                        now_ns,
+                    );
+                    actions.extend(out.actions);
+                    decisions.extend(out.decisions);
+                }
+                Some(crate::gpu::RunnerStatus::Cordoned | crate::gpu::RunnerStatus::Draining) => {
+                    // If no step in this group is still actively running on the cordoned runner,
+                    // restart the group elsewhere so subsequent steps do not deadlock.
+                    let has_active_running = self.nodes.values().any(|n| {
+                        n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+                            && n.assigned_runner.as_deref() == Some(pinned_id.as_str())
+                            && matches!(
+                                n.state,
+                                NodeState::Running | NodeState::Ready | NodeState::Stopping
+                            )
+                    });
+                    if !has_active_running {
+                        let out = self.restart_idle_pinned_groups_without_dispatch(
+                            &pinned_id,
+                            "pinned runner cordoned/draining",
+                            runners,
+                            now_ns,
+                        );
+                        actions.extend(out.actions);
+                        decisions.extend(out.decisions);
+                    }
+                }
+                Some(crate::gpu::RunnerStatus::Online | crate::gpu::RunnerStatus::Offline) => {}
+            }
+        }
+    }
+
+    /// Restarts unfinished affinity groups pinned to `runner_id` that have no step actively running
+    /// on `runner_id` (e.g. after an operator cordons/drains the runner between steps).
+    pub fn restart_idle_pinned_groups_for_runner(
+        &mut self,
+        runner_id: &str,
+        reason: &str,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+    ) -> FrontierOutcome {
+        let mut out =
+            self.restart_idle_pinned_groups_without_dispatch(runner_id, reason, runners, now_ns);
+        let dispatch = self.try_dispatch_frontier(runners, now_ns);
+        out.actions.extend(dispatch.actions);
+        out.decisions.extend(dispatch.decisions);
+        out
+    }
+
+    fn restart_idle_pinned_groups_without_dispatch(
+        &mut self,
+        runner_id: &str,
+        reason: &str,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+    ) -> FrontierOutcome {
+        let pinned_keys: Vec<String> = self
+            .affinity_pins
+            .iter()
+            .filter(|(_, rid)| rid.as_str() == runner_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        let has_eligible_group = pinned_keys.iter().any(|key| {
+            let has_unfinished = self.nodes.values().any(|n| {
+                !n.state.is_terminal()
+                    && n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+            });
+            let has_running_on_runner = self.nodes.values().any(|n| {
+                n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+                    && n.assigned_runner.as_deref() == Some(runner_id)
+                    && matches!(
+                        n.state,
+                        NodeState::Running | NodeState::Ready | NodeState::Stopping
+                    )
+            });
+            has_unfinished && !has_running_on_runner
+        });
+
+        if !has_eligible_group {
+            return FrontierOutcome {
+                actions: vec![],
+                decisions: vec![],
+            };
+        }
+
+        self.handle_runner_loss_without_dispatch(runner_id, true, reason, runners, now_ns)
+    }
+
     /// Handles the loss (heartbeat timeout or Spot preemption) of `lost_runner_id` across the run.
     ///
     /// - For any unfinished affinity group pinned to `lost_runner_id`: releases leases, checks
@@ -983,6 +1107,28 @@ impl RunGraph {
     /// - For non-affinity (`affinity = "none"`) or unpinned steps assigned to `lost_runner_id`:
     ///   handles each step independently via `NodeEvent::Preempted` / `NodeEvent::RunnerLost`.
     pub fn handle_runner_loss(
+        &mut self,
+        lost_runner_id: &str,
+        preempted: bool,
+        reason: &str,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+    ) -> FrontierOutcome {
+        let mut out = self.handle_runner_loss_without_dispatch(
+            lost_runner_id,
+            preempted,
+            reason,
+            runners,
+            now_ns,
+        );
+        // Re-evaluate active frontier so restarted roots dispatch onto another online runner
+        let dispatch_out = self.try_dispatch_frontier(runners, now_ns);
+        out.actions.extend(dispatch_out.actions);
+        out.decisions.extend(dispatch_out.decisions);
+        out
+    }
+
+    fn handle_runner_loss_without_dispatch(
         &mut self,
         lost_runner_id: &str,
         preempted: bool,
@@ -1256,11 +1402,6 @@ impl RunGraph {
                 decisions.extend(out.decisions);
             }
         }
-
-        // 4. Re-evaluate active frontier so restarted roots dispatch onto another online runner
-        let dispatch_out = self.try_dispatch_frontier(runners, now_ns);
-        actions.extend(dispatch_out.actions);
-        decisions.extend(dispatch_out.decisions);
 
         FrontierOutcome { actions, decisions }
     }

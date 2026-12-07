@@ -1053,4 +1053,92 @@ mod tests {
         assert_eq!(stored.status, RunnerStatus::Cordoned);
         assert_eq!(stored.admin_status, Some(RunnerStatus::Cordoned));
     }
+
+    #[tokio::test]
+    async fn http_delete_pinned_runner_restarts_affinity_group_on_healthy_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let app = build_router(state.clone());
+
+        let now = now_ns();
+        let r1 = sample_runner("rn_linux_x86_64_a", now);
+        state.store.upsert_runner(&r1).unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "delete-pin"
+            schema_version = 1
+            [step.a]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.b]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.b.dependencies]
+            requires = ["a"]
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        // Start & finish step `a` via HTTP /v1/broker/events, then cordon & finish so active_steps==0
+        for ev in [
+            rci_core::frontier::NodeEvent::Started,
+            rci_core::frontier::NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        ] {
+            let ev_req = Request::builder()
+                .method("POST")
+                .uri("/v1/broker/events")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&RunnerStepEventReport {
+                        runner_id: "rn_linux_x86_64_a".to_string(),
+                        cert_fingerprint: "sha256:test".to_string(),
+                        run_id: run_id.clone(),
+                        step_id: "a".to_string(),
+                        attempt: 1,
+                        event: ev,
+                        manifest: None,
+                        gpu_binding: None,
+                        emitted_subgraph_toml: None,
+                        signature: String::new(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap();
+            let resp = app.clone().oneshot(ev_req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Bring runner B online, then DELETE runner A via HTTP
+        let r2 = sample_runner("rn_linux_x86_64_b", now);
+        state.store.upsert_runner(&r2).unwrap();
+        // Simulate runner A reporting active_steps = 0 (e.g. offline/cordoned idle)
+        state
+            .store
+            .update_runner_status("rn_linux_x86_64_a", RunnerStatus::Offline)
+            .unwrap();
+
+        let del_req = Request::builder()
+            .method("DELETE")
+            .uri("/v1/fleet/runners/rn_linux_x86_64_a")
+            .body(Body::empty())
+            .unwrap();
+        let del_resp = app.clone().oneshot(del_req).await.unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let snap = state.store.get_run_snapshot(&run_id).unwrap();
+        assert_eq!(
+            snap.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_b")
+        );
+        assert_eq!(snap.nodes["a"].state, rci_core::frontier::NodeState::Dispatched);
+        assert_eq!(
+            snap.nodes["a"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_b")
+        );
+    }
 }

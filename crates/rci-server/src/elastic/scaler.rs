@@ -575,10 +575,23 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
                 }
                 if let Some(key) = node.spec.effective_affinity_key() {
                     // Never count steps waiting for a pinned, online runner as unmet demand
-                    if let Some(pinned_id) = active.graph.affinity_pins.get(&key)
-                        && online_runner_ids.contains(pinned_id)
-                    {
-                        continue;
+                    if let Some(pinned_id) = active.graph.affinity_pins.get(&key) {
+                        if online_runner_ids.contains(pinned_id) {
+                            continue;
+                        }
+                        // Also skip if the pinned runner is cordoned/draining and still finishing
+                        // a running step in this group (once it finishes, the group will unpin).
+                        let pinned_still_running_group = active.graph.nodes.values().any(|other| {
+                            other.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+                                && other.assigned_runner.as_deref() == Some(pinned_id.as_str())
+                                && matches!(
+                                    other.state,
+                                    NodeState::Running | NodeState::Ready | NodeState::Stopping
+                                )
+                        });
+                        if pinned_still_running_group {
+                            continue;
+                        }
                     }
                     // Never launch CPU-only EC2 Spot instances for an affinity group that contains GPU steps
                     let group_needs_gpu = active.graph.nodes.values().any(|other| {
@@ -1139,5 +1152,96 @@ mod tests {
         assert!(rep.launched.is_empty());
         assert!(provider.live_instances().is_empty());
         let _ = run_id;
+    }
+
+    #[tokio::test]
+    async fn scaler_terminating_pinned_elastic_runner_restarts_group_on_onprem() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let clock = Arc::new(FakeClock::new(70_000 * SEC));
+        let provider = FakeCapacityProvider::new(clock.clone());
+        let mut scaler = ElasticScaler::new(test_config(), provider.clone(), clock.clone());
+
+        // Seed an elastic runner pinned to a multi-step run
+        let elastic_id = "rn_linux_x86_64_ec2_pin1";
+        provider.seed_instance(ManagedInstance {
+            instance_id: "i-pin1".to_string(),
+            runner_id: elastic_id.to_string(),
+            target: TargetTuple {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+            },
+            instance_type: "c7i.2xlarge".to_string(),
+            vcpus: 8,
+            state: InstanceState::Running,
+            launched_at_ns: clock.now_ns(),
+            server_id: "rci-test".to_string(),
+        });
+        let elastic_rec = make_runner(elastic_id, "linux", "x86_64", true, 0, clock.now_ns());
+        state.store.upsert_runner(&elastic_rec).unwrap();
+        scaler.reconcile_on_start(&state).await.unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "scaler-repin"
+            schema_version = 1
+            [step.a]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.b]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.b.dependencies]
+            requires = ["a"]
+        "#;
+        let (run_id, _, _, snap) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            snap.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some(elastic_id)
+        );
+
+        // On-prem runner becomes available, then elastic runner is cordoned (e.g. rebalance)
+        // with active_steps == 0 (never started step `a` or drained) -> scaler terminates it.
+        let on_prem = make_runner(
+            "rn_linux_x86_64_onprem",
+            "linux",
+            "x86_64",
+            false,
+            0,
+            clock.now_ns(),
+        );
+        state.store.upsert_runner(&on_prem).unwrap();
+        state
+            .store
+            .update_runner_status(elastic_id, RunnerStatus::Cordoned)
+            .unwrap();
+        let mut drained_rec = state
+            .store
+            .list_runners()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.runner_id == elastic_id)
+            .unwrap();
+        drained_rec.active_steps = 0;
+        state.store.upsert_runner(&drained_rec).unwrap();
+        state.broker.lock().unwrap().pending_dispatches.remove(elastic_id);
+
+        let rep = scaler.tick(&state).await.unwrap();
+        assert_eq!(rep.terminated, vec!["i-pin1".to_string()]);
+        assert!(rep.launched.is_empty());
+
+        // Group must now be unpinned from the terminated elastic runner and running on on-prem!
+        let updated = state.store.get_run_snapshot(&run_id).unwrap();
+        assert_eq!(
+            updated.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_onprem")
+        );
+        assert_eq!(updated.nodes["a"].state, NodeState::Dispatched);
+        assert_eq!(
+            updated.nodes["a"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_onprem")
+        );
     }
 }

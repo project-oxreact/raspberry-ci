@@ -578,13 +578,14 @@ impl ServerState {
         actor_id: &str,
         reason: Option<String>,
     ) -> Result<RunnerRecord> {
+        let now = now_ns();
         let updated = self.store.update_runner_status(runner_id, status)?;
         self.store.append_audit_event(
             &self.signer,
             "_system",
             None,
             "FleetRunnerStatusChanged",
-            now_ns(),
+            now,
             Actor {
                 kind: ActorKind::Operator,
                 id: actor_id.to_string(),
@@ -596,7 +597,97 @@ impl ServerState {
                 "reason": reason,
             }),
         )?;
+        if matches!(status, RunnerStatus::Cordoned | RunnerStatus::Draining) {
+            {
+                let mut broker = self.broker.lock().unwrap();
+                broker.pending_dispatches.remove(runner_id);
+            }
+            let reason_str = reason.unwrap_or_else(|| format!("runner `{runner_id}` cordoned/draining"));
+            self.restart_idle_pinned_groups_for_runner(runner_id, &reason_str, now)?;
+        }
         Ok(updated)
+    }
+
+    fn restart_idle_pinned_groups_for_runner(
+        &self,
+        runner_id: &str,
+        reason: &str,
+        now: u64,
+    ) -> Result<()> {
+        let mut runners = self.store.list_runners()?;
+        let mut active_runs = self.active_runs.lock().unwrap();
+        let mut any_changed = false;
+        for (run_id, active) in active_runs.iter_mut() {
+            if active.graph.is_finished() {
+                continue;
+            }
+            let out = active
+                .graph
+                .restart_idle_pinned_groups_for_runner(runner_id, reason, &mut runners, now);
+            if !out.actions.is_empty() || !out.decisions.is_empty() {
+                self.record_decisions(run_id, out.decisions)?;
+                self.enqueue_actions(&active.graph, &active.pipeline_env, out.actions)?;
+                let snap = active.graph.snapshot();
+                let finished_at = if snap.is_finished { Some(now) } else { None };
+                self.store.update_run_snapshot(run_id, &snap, finished_at)?;
+                let _ = self.frontier_tx.send(snap);
+                any_changed = true;
+            }
+        }
+        if any_changed {
+            for r in &runners {
+                let _ = self.store.upsert_runner(r);
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_runs_for_lost_runner(
+        &self,
+        runner_id: &str,
+        preempted: bool,
+        reason: &str,
+        now: u64,
+    ) -> Result<()> {
+        let mut runners = self.store.list_runners()?;
+        let mut active_runs = self.active_runs.lock().unwrap();
+        let mut any_changed = false;
+        for (run_id, active) in active_runs.iter_mut() {
+            if active.graph.is_finished() {
+                continue;
+            }
+            let has_pin = active.graph.affinity_pins.values().any(|r| r == runner_id);
+            let has_active = active.graph.nodes.values().any(|n| {
+                n.assigned_runner.as_deref() == Some(runner_id)
+                    && matches!(
+                        n.state,
+                        NodeState::Dispatched
+                            | NodeState::Running
+                            | NodeState::Ready
+                            | NodeState::Stopping
+                    )
+            });
+            if !has_pin && !has_active {
+                continue;
+            }
+            let out =
+                active
+                    .graph
+                    .handle_runner_loss(runner_id, preempted, reason, &mut runners, now);
+            self.record_decisions(run_id, out.decisions)?;
+            self.enqueue_actions(&active.graph, &active.pipeline_env, out.actions)?;
+            let snap = active.graph.snapshot();
+            let finished_at = if snap.is_finished { Some(now) } else { None };
+            self.store.update_run_snapshot(run_id, &snap, finished_at)?;
+            let _ = self.frontier_tx.send(snap);
+            any_changed = true;
+        }
+        if any_changed {
+            for r in &runners {
+                let _ = self.store.upsert_runner(r);
+            }
+        }
+        Ok(())
     }
 
     /// Same as `reap_stale_runners`, except enforces a one-timeout grace window after server boot
@@ -818,6 +909,13 @@ impl ServerState {
         )?;
 
         let mut requeued_steps = Vec::new();
+        if notice.kind == InterruptKind::RebalanceRecommendation {
+            {
+                let mut broker = self.broker.lock().unwrap();
+                broker.pending_dispatches.remove(&notice.runner_id);
+            }
+            self.restart_idle_pinned_groups_for_runner(&notice.runner_id, &notice.reason, now)?;
+        }
         if notice.kind == InterruptKind::SpotInterruption {
             {
                 let mut broker = self.broker.lock().unwrap();
@@ -932,12 +1030,16 @@ impl ServerState {
             broker.pending_stops.remove(runner_id);
         }
         if removed {
+            let now = now_ns();
+            let reason_str = reason
+                .clone()
+                .unwrap_or_else(|| format!("runner `{runner_id}` removed from fleet"));
             self.store.append_audit_event(
                 &self.signer,
                 "_system",
                 None,
                 "FleetRunnerRemoved",
-                now_ns(),
+                now,
                 Actor {
                     kind: actor_kind,
                     id: actor_id.to_string(),
@@ -948,6 +1050,7 @@ impl ServerState {
                     "reason": reason,
                 }),
             )?;
+            self.recover_runs_for_lost_runner(runner_id, true, &reason_str, now)?;
         }
         Ok(removed)
     }
