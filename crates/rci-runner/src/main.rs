@@ -40,6 +40,9 @@ enum Commands {
         token: String,
         #[arg(long)]
         name: Option<String>,
+        /// Optional KEY=VALUE labels persisted in runner config (repeatable, e.g. --label elastic=true).
+        #[arg(long = "label", value_parser = parse_label)]
+        labels: Vec<(String, String)>,
     },
     /// Run the runner daemon loop (heartbeat, poll dispatches, execute supervised steps).
     Run {
@@ -51,6 +54,9 @@ enum Commands {
         work_root: Option<PathBuf>,
         #[arg(long)]
         base_workspace: Option<PathBuf>,
+        /// Additional KEY=VALUE labels merged into heartbeats (repeatable).
+        #[arg(long = "label", value_parser = parse_label)]
+        labels: Vec<(String, String)>,
     },
     /// Probe and print local hardware, OS/arch target, supervision driver, and discovered GPUs.
     Probe,
@@ -63,6 +69,15 @@ struct RunnerConfig {
     cert_fingerprint: String,
     signing_key_hex: String,
     server_ledger_pubkey: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+}
+
+fn parse_label(s: &str) -> std::result::Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .ok_or_else(|| format!("expected KEY=VALUE label, got `{s}`"))
 }
 
 #[tokio::main]
@@ -98,6 +113,7 @@ async fn main() -> Result<()> {
             server_url,
             token,
             name,
+            labels,
         } => {
             std::fs::create_dir_all(&cli.state_dir)?;
             let target = TargetTuple::host();
@@ -135,6 +151,7 @@ async fn main() -> Result<()> {
                 cert_fingerprint: enrolled.cert_bundle.fingerprint.clone(),
                 signing_key_hex: hex::encode(signer.to_bytes()),
                 server_ledger_pubkey: enrolled.server_ledger_pubkey,
+                labels: labels.into_iter().collect(),
             };
             save_config(&cli.state_dir, &cfg)?;
             println!(
@@ -147,8 +164,12 @@ async fn main() -> Result<()> {
             max_concurrent,
             work_root,
             base_workspace,
+            labels,
         } => {
-            let cfg = load_or_bootstrap_config(&cli.state_dir, server.as_deref())?;
+            let mut cfg = load_or_bootstrap_config(&cli.state_dir, server.as_deref())?;
+            for (k, v) in labels {
+                cfg.labels.insert(k, v);
+            }
             run_daemon(cfg, &cli.state_dir, max_concurrent, work_root, base_workspace).await?;
         }
     }
@@ -203,7 +224,7 @@ async fn run_daemon(
             gpus: gpus.clone(),
             status: RunnerStatus::Online,
             last_heartbeat_ns: now_ns(),
-            labels: BTreeMap::new(),
+            labels: cfg.labels.clone(),
         };
 
         let hb_url = format!("{}/v1/broker/heartbeat", cfg.server_url);
@@ -459,6 +480,7 @@ fn load_or_bootstrap_config(dir: &Path, server_override: Option<&str>) -> Result
         cert_fingerprint: "dev:unassigned".to_string(),
         signing_key_hex: hex::encode(signer.to_bytes()),
         server_ledger_pubkey: String::new(),
+        labels: BTreeMap::new(),
     };
     save_config(dir, &cfg)?;
     Ok(cfg)

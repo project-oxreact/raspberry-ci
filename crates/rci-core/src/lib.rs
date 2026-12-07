@@ -555,4 +555,47 @@ mod tests {
         assert_eq!(sd.env_drifts.len(), 1);
         assert!(sd.env_drifts[0].secret_changed);
     }
+
+    #[test]
+    fn matcher_prefers_on_prem_over_elastic_runners() {
+        use crate::gpu::{GpuSlotMatcher, SlotMatchResult};
+        use crate::pipeline::ResourceSpec;
+
+        let mut on_prem = make_runner("rn_linux_x86_64_workstation", "linux", "x86_64", vec![]);
+        on_prem.max_concurrent_steps = 2;
+        on_prem.active_steps = 1; // has 1 free slot
+
+        let mut elastic = make_runner("rn_linux_x86_64_ec2_01", "linux", "x86_64", vec![]);
+        elastic.max_concurrent_steps = 1;
+        elastic.active_steps = 0; // completely idle, lexicographically earlier id
+        elastic.labels.insert("elastic".to_string(), "true".to_string());
+
+        let target = TargetTuple {
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+        };
+        let runners = vec![elastic.clone(), on_prem.clone()];
+
+        // Even though elastic has 0 active steps and on_prem has 1, on_prem still has a free slot
+        let res = GpuSlotMatcher::match_step(Some(&target), &ResourceSpec::default(), &runners, &[]);
+        assert_eq!(
+            res,
+            SlotMatchResult::Matched {
+                runner_id: "rn_linux_x86_64_workstation".to_string(),
+                gpu_device_ids: vec![],
+            }
+        );
+
+        // Once on_prem is full, dispatch overflows to elastic
+        on_prem.active_steps = 2;
+        let runners_full = vec![elastic, on_prem];
+        let res2 = GpuSlotMatcher::match_step(Some(&target), &ResourceSpec::default(), &runners_full, &[]);
+        assert_eq!(
+            res2,
+            SlotMatchResult::Matched {
+                runner_id: "rn_linux_x86_64_ec2_01".to_string(),
+                gpu_device_ids: vec![],
+            }
+        );
+    }
 }

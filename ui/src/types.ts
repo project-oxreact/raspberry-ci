@@ -219,6 +219,7 @@ export interface RunnerRecord {
   gpus: GpuDevice[];
   status: string;
   last_heartbeat_ns: number;
+  labels?: Record<string, string>;
 }
 
 export interface SecretMetadata {

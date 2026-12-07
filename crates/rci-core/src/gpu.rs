@@ -148,6 +148,12 @@ pub struct RunnerRecord {
     pub labels: BTreeMap<String, String>,
 }
 
+impl RunnerRecord {
+    pub fn is_elastic(&self) -> bool {
+        self.labels.get("elastic").is_some_and(|v| v == "true")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SlotMatchResult {
     Matched {
@@ -194,9 +200,9 @@ impl GpuSlotMatcher {
         let mut saw_capable_gpu_hardware = false;
         let mut saw_capacity_busy = false;
 
-        // Sort candidates by least active steps for even distribution
+        // Prefer on-prem runners over elastic overflow runners; within each tier pick least busy
         let mut candidates = target_runners;
-        candidates.sort_by_key(|r| (r.active_steps, r.runner_id.clone()));
+        candidates.sort_by_key(|r| (r.is_elastic(), r.active_steps, r.runner_id.clone()));
 
         for runner in candidates {
             if runner.active_steps >= runner.max_concurrent_steps {
