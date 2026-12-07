@@ -32,6 +32,11 @@ pub struct ActiveRun {
 pub struct BrokerQueues {
     pub pending_dispatches: HashMap<String, VecDeque<DispatchedStepAssignment>>,
     pub pending_stops: HashMap<String, VecDeque<StopStepCommand>>,
+    /// Tracks `(runner_id, run_id, step_id) -> stop_delivered` while a stop/cancel is pending
+    /// or executing on that runner. While present, new dispatches of the same `(run_id, step_id)`
+    /// to that runner are held so old runners (which key their stop map by `(run_id, step_id)`
+    /// without attempt) cannot cancel the newly dispatched attempt when the old attempt exits.
+    pub cancelling_steps: HashMap<(String, String, String), bool>,
 }
 
 impl BrokerQueues {
@@ -39,7 +44,104 @@ impl BrokerQueues {
         Self {
             pending_dispatches: HashMap::new(),
             pending_stops: HashMap::new(),
+            cancelling_steps: HashMap::new(),
         }
+    }
+
+    pub fn enqueue_stop(&mut self, runner_id: String, cmd: StopStepCommand) {
+        self.cancelling_steps.insert(
+            (runner_id.clone(), cmd.run_id.clone(), cmd.step_id.clone()),
+            false,
+        );
+        self.pending_stops
+            .entry(runner_id)
+            .or_default()
+            .push_back(cmd);
+    }
+
+    pub fn mark_step_terminal(
+        &mut self,
+        runner_id: &str,
+        run_id: &str,
+        step_id: &str,
+        attempt: u32,
+    ) {
+        self.cancelling_steps.remove(&(
+            runner_id.to_string(),
+            run_id.to_string(),
+            step_id.to_string(),
+        ));
+        if let Some(q) = self.pending_stops.get_mut(runner_id) {
+            q.retain(|s| {
+                !(s.run_id == run_id
+                    && s.step_id == step_id
+                    && s.attempt.is_none_or(|a| a <= attempt))
+            });
+            if q.is_empty() {
+                self.pending_stops.remove(runner_id);
+            }
+        }
+    }
+
+    pub fn clear_runner(&mut self, runner_id: &str) {
+        self.pending_dispatches.remove(runner_id);
+        self.pending_stops.remove(runner_id);
+        self.cancelling_steps
+            .retain(|(rid, _, _), _| rid != runner_id);
+    }
+
+    /// Drains stops and eligible dispatches for a runner's heartbeat poll.
+    ///
+    /// Never returns a `StopStepCommand` and a `DispatchedStepAssignment` for the same
+    /// `(run_id, step_id)` to the same runner in one poll reply, and holds any redispatch of
+    /// `(run_id, step_id)` on `runner_id` until either the old attempt reports terminal or the
+    /// stop was delivered in a prior poll and the runner now reports `active_steps == 0`.
+    pub fn drain_for_heartbeat(
+        &mut self,
+        runner_id: &str,
+        reported_active_steps: u32,
+    ) -> (Vec<DispatchedStepAssignment>, Vec<StopStepCommand>) {
+        if reported_active_steps == 0 {
+            self.cancelling_steps
+                .retain(|(rid, _, _), delivered| !(rid == runner_id && *delivered));
+        }
+
+        let stop_steps: Vec<StopStepCommand> = self
+            .pending_stops
+            .remove(runner_id)
+            .map(|q| q.into_iter().collect())
+            .unwrap_or_default();
+
+        for stop in &stop_steps {
+            self.cancelling_steps.insert(
+                (
+                    runner_id.to_string(),
+                    stop.run_id.clone(),
+                    stop.step_id.clone(),
+                ),
+                true,
+            );
+        }
+
+        let mut dispatches = Vec::new();
+        if let Some(q) = self.pending_dispatches.get_mut(runner_id) {
+            let mut held = VecDeque::new();
+            while let Some(d) = q.pop_front() {
+                let key = (runner_id.to_string(), d.run_id.clone(), d.step_id.clone());
+                if self.cancelling_steps.contains_key(&key) {
+                    held.push_back(d);
+                } else {
+                    dispatches.push(d);
+                }
+            }
+            if held.is_empty() {
+                self.pending_dispatches.remove(runner_id);
+            } else {
+                *q = held;
+            }
+        }
+
+        (dispatches, stop_steps)
     }
 }
 
@@ -227,6 +329,20 @@ impl ServerState {
         };
 
         let mut runners = self.store.list_runners()?;
+        // Any terminal report from a runner proves that attempt has exited on that runner,
+        // even if the DAG already superseded it — release any same-step cancel hold immediately.
+        if matches!(
+            report.event,
+            NodeEvent::Succeeded { .. } | NodeEvent::Failed { .. } | NodeEvent::Cancelled { .. }
+        ) {
+            self.broker.lock().unwrap().mark_step_terminal(
+                &report.runner_id,
+                &report.run_id,
+                &report.step_id,
+                report.attempt,
+            );
+        }
+
         let before_slots = snapshot_active_steps(&runners);
         let mut active_runs = self.active_runs.lock().unwrap();
         let active = active_runs
@@ -543,17 +659,16 @@ impl ServerState {
                 } => {
                     if let Some(rid) = runner_id {
                         let attempt = graph.nodes.get(&step_id).map(|n| n.attempt);
-                        broker
-                            .pending_stops
-                            .entry(rid)
-                            .or_default()
-                            .push_back(StopStepCommand {
+                        broker.enqueue_stop(
+                            rid,
+                            StopStepCommand {
                                 run_id: graph.run_id.clone(),
                                 step_id,
                                 attempt,
                                 reason,
                                 graceful: true,
-                            });
+                            },
+                        );
                     }
                 }
                 SchedulerAction::CancelStep {
@@ -579,17 +694,16 @@ impl ServerState {
                             }
                         }
                         if !removed_undelivered {
-                            broker
-                                .pending_stops
-                                .entry(rid)
-                                .or_default()
-                                .push_back(StopStepCommand {
+                            broker.enqueue_stop(
+                                rid,
+                                StopStepCommand {
                                     run_id: graph.run_id.clone(),
                                     step_id,
                                     attempt: target_attempt,
                                     reason,
                                     graceful: false,
-                                });
+                                },
+                            );
                         }
                     }
                 }
@@ -774,10 +888,16 @@ impl ServerState {
 
         // Drop unpolled dispatches targeted at now-offline runners (keep pending_stops so
         // if a partitioned runner reconnects it still receives cancellation for old attempts).
+        let mut undelivered: std::collections::HashSet<(String, String, String, u32)> =
+            std::collections::HashSet::new();
         {
             let mut broker = self.broker.lock().unwrap();
             for rid in &marked_offline {
-                broker.pending_dispatches.remove(rid);
+                if let Some(q) = broker.pending_dispatches.remove(rid) {
+                    for d in q {
+                        undelivered.insert((rid.clone(), d.run_id, d.step_id, d.attempt));
+                    }
+                }
             }
         }
 
@@ -793,7 +913,7 @@ impl ServerState {
                     .affinity_pins
                     .values()
                     .any(|rid| rid == lost_runner_id);
-                let active_on_lost: Vec<(String, u32)> = active
+                let active_on_lost: Vec<(String, u32, NodeState)> = active
                     .graph
                     .nodes
                     .values()
@@ -807,7 +927,7 @@ impl ServerState {
                                     | NodeState::Stopping
                             )
                     })
-                    .map(|n| (n.id.clone(), n.attempt))
+                    .map(|n| (n.id.clone(), n.attempt, n.state))
                     .collect();
                 if !has_pin && active_on_lost.is_empty() {
                     continue;
@@ -818,18 +938,28 @@ impl ServerState {
                 // and reconnects, it stops the superseded attempt instead of double-executing.
                 if !active_on_lost.is_empty() {
                     let mut broker = self.broker.lock().unwrap();
-                    let stops = broker
-                        .pending_stops
-                        .entry(lost_runner_id.clone())
-                        .or_default();
-                    for (step_id, attempt) in &active_on_lost {
-                        stops.push_back(StopStepCommand {
-                            run_id: run_id.clone(),
-                            step_id: step_id.clone(),
-                            attempt: Some(*attempt),
-                            reason: format!("{reason}; cancelling superseded attempt {attempt}"),
-                            graceful: false,
-                        });
+                    for (step_id, attempt, node_state) in &active_on_lost {
+                        let skip_unpolled = *node_state == NodeState::Dispatched
+                            && undelivered.contains(&(
+                                lost_runner_id.clone(),
+                                run_id.clone(),
+                                step_id.clone(),
+                                *attempt,
+                            ));
+                        if !skip_unpolled {
+                            broker.enqueue_stop(
+                                lost_runner_id.clone(),
+                                StopStepCommand {
+                                    run_id: run_id.clone(),
+                                    step_id: step_id.clone(),
+                                    attempt: Some(*attempt),
+                                    reason: format!(
+                                        "{reason}; cancelling superseded attempt {attempt}"
+                                    ),
+                                    graceful: false,
+                                },
+                            );
+                        }
                     }
                 }
                 self.store.append_audit_event(
@@ -1017,17 +1147,16 @@ impl ServerState {
                     )?;
                     {
                         let mut broker = self.broker.lock().unwrap();
-                        broker
-                            .pending_stops
-                            .entry(notice.runner_id.clone())
-                            .or_default()
-                            .push_back(StopStepCommand {
+                        broker.enqueue_stop(
+                            notice.runner_id.clone(),
+                            StopStepCommand {
                                 run_id: run_id.clone(),
                                 step_id: step_id.clone(),
                                 attempt: Some(*attempt),
                                 reason: notice.reason.clone(),
                                 graceful: true,
-                            });
+                            },
+                        );
                     }
                     requeued_steps.push((run_id.clone(), step_id.clone()));
                 }
@@ -1068,8 +1197,7 @@ impl ServerState {
         let removed = self.store.delete_runner(runner_id)?;
         {
             let mut broker = self.broker.lock().unwrap();
-            broker.pending_dispatches.remove(runner_id);
-            broker.pending_stops.remove(runner_id);
+            broker.clear_runner(runner_id);
         }
         if removed {
             let now = now_ns();

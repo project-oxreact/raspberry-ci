@@ -805,16 +805,8 @@ async fn broker_heartbeat(
     let _ = state.tick_frontiers();
 
     let mut broker = state.broker.lock().unwrap();
-    let dispatches = broker
-        .pending_dispatches
-        .remove(&runner_id)
-        .map(|q| q.into_iter().collect())
-        .unwrap_or_default();
-    let stop_steps = broker
-        .pending_stops
-        .remove(&runner_id)
-        .map(|q| q.into_iter().collect())
-        .unwrap_or_default();
+    let (dispatches, stop_steps) =
+        broker.drain_for_heartbeat(&runner_id, req.runner.active_steps);
 
     Json(RunnerPollResponse {
         dispatches,
@@ -1195,10 +1187,86 @@ mod tests {
             .reap_stale_runners(t0 + timeout_ns + 1_000_000_000, timeout_ns)
             .unwrap();
 
-        // Runner reconnects via HTTP /v1/broker/heartbeat: it must receive BOTH:
-        // - a stop command targeting attempt 1 (cancelling the old process)
-        // - a fresh dispatch for attempt 2
+        // Heartbeat #1 on reconnect while attempt 1 is still active (`active_steps = 1`):
+        // server MUST deliver ONLY the stop for attempt 1 and hold attempt 2 so old runners
+        // (which key their stop map by `(run_id, step_id)`) cannot kill attempt 2 when attempt 1 exits.
+        let mut runner_busy = sample_runner(rid, now_ns());
+        runner_busy.active_steps = 1;
         let hb_req = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: runner_busy.clone(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let hb_resp = app.clone().oneshot(hb_req).await.unwrap();
+        assert_eq!(hb_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(hb_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let poll1: RunnerPollResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(poll1.stop_steps.len(), 1);
+        assert_eq!(poll1.stop_steps[0].step_id, "build");
+        assert_eq!(poll1.stop_steps[0].attempt, Some(1));
+        assert!(poll1.dispatches.is_empty());
+
+        // Heartbeat #2 while attempt 1 is still shutting down (`active_steps = 1`):
+        // attempt 2 stays held until attempt 1 reports terminal.
+        let hb_req2 = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: runner_busy,
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let hb_resp2 = app.clone().oneshot(hb_req2).await.unwrap();
+        let body2 = axum::body::to_bytes(hb_resp2.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let poll2: RunnerPollResponse = serde_json::from_slice(&body2).unwrap();
+        assert!(poll2.stop_steps.is_empty());
+        assert!(poll2.dispatches.is_empty());
+
+        // Old attempt 1 finishes teardown and reports Failed (ignored by DAG, clears cancel hold)
+        let fail_req = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/events")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerStepEventReport {
+                    runner_id: rid.to_string(),
+                    cert_fingerprint: "fp".to_string(),
+                    run_id: run_id.clone(),
+                    step_id: "build".to_string(),
+                    attempt: 1,
+                    event: rci_core::frontier::NodeEvent::Failed {
+                        exit_code: Some(143),
+                        reason: "cancelled".to_string(),
+                        duration_ms: 50,
+                    },
+                    manifest: None,
+                    gpu_binding: None,
+                    emitted_subgraph_toml: None,
+                    signature: "sig".to_string(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(fail_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Heartbeat #3 after attempt 1 exited: attempt 2 is now released cleanly
+        let hb_req3 = Request::builder()
             .method("POST")
             .uri("/v1/broker/heartbeat")
             .header("content-type", "application/json")
@@ -1209,18 +1277,105 @@ mod tests {
                 .unwrap(),
             ))
             .unwrap();
-        let hb_resp = app.clone().oneshot(hb_req).await.unwrap();
-        assert_eq!(hb_resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(hb_resp.into_body(), 1024 * 1024)
+        let hb_resp3 = app.clone().oneshot(hb_req3).await.unwrap();
+        let body3 = axum::body::to_bytes(hb_resp3.into_body(), 1024 * 1024)
             .await
             .unwrap();
-        let poll: RunnerPollResponse = serde_json::from_slice(&body).unwrap();
+        let poll3: RunnerPollResponse = serde_json::from_slice(&body3).unwrap();
+        assert!(poll3.stop_steps.is_empty());
+        assert_eq!(poll3.dispatches.len(), 1);
+        assert_eq!(poll3.dispatches[0].step_id, "build");
+        assert_eq!(poll3.dispatches[0].attempt, 2);
+    }
 
-        assert_eq!(poll.stop_steps.len(), 1);
-        assert_eq!(poll.stop_steps[0].step_id, "build");
-        assert_eq!(poll.stop_steps[0].attempt, Some(1));
-        assert_eq!(poll.dispatches.len(), 1);
-        assert_eq!(poll.dispatches[0].step_id, "build");
-        assert_eq!(poll.dispatches[0].attempt, 2);
+    #[tokio::test]
+    async fn http_restarted_runner_releases_held_dispatch_on_next_idle_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let app = build_router(state.clone());
+        let t0 = now_ns();
+        let rid = "rn_linux_x86_64_restarted";
+        state
+            .store
+            .upsert_runner(&sample_runner(rid, t0))
+            .unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "restart-fallback"
+            schema_version = 1
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            retries = 1
+            exec = ["true"]
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        state.broker.lock().unwrap().pending_dispatches.clear();
+        state
+            .handle_runner_event(RunnerStepEventReport {
+                runner_id: rid.to_string(),
+                cert_fingerprint: "fp".to_string(),
+                run_id,
+                step_id: "build".to_string(),
+                attempt: 1,
+                event: rci_core::frontier::NodeEvent::Started,
+                manifest: None,
+                gpu_binding: None,
+                emitted_subgraph_toml: None,
+                signature: "sig".to_string(),
+            })
+            .unwrap();
+
+        let timeout_ns = 60_000_000_000u64;
+        state
+            .reap_stale_runners(t0 + timeout_ns + 1_000_000_000, timeout_ns)
+            .unwrap();
+
+        // Runner crashed & restarted (so it never sends Failed for attempt 1, reports active_steps = 0):
+        // Heartbeat #1 still separates stop from dispatch so stop + dispatch never share a poll reply.
+        let hb1 = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: sample_runner(rid, now_ns()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let poll1: RunnerPollResponse = serde_json::from_slice(
+            &axum::body::to_bytes(app.clone().oneshot(hb1).await.unwrap().into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(poll1.stop_steps.len(), 1);
+        assert!(poll1.dispatches.is_empty());
+
+        // Heartbeat #2 with active_steps == 0 sees stop was already delivered -> releases attempt 2.
+        let hb2 = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: sample_runner(rid, now_ns()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let poll2: RunnerPollResponse = serde_json::from_slice(
+            &axum::body::to_bytes(app.clone().oneshot(hb2).await.unwrap().into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(poll2.stop_steps.is_empty());
+        assert_eq!(poll2.dispatches.len(), 1);
+        assert_eq!(poll2.dispatches[0].step_id, "build");
+        assert_eq!(poll2.dispatches[0].attempt, 2);
     }
 }
