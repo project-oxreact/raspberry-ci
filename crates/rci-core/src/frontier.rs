@@ -647,6 +647,8 @@ impl RunGraph {
             }
         }
 
+        self.cleanup_finished_pins();
+
         FrontierOutcome { actions, decisions }
     }
 
@@ -700,15 +702,30 @@ impl RunGraph {
                 });
             }
             NodeEvent::RunnerLost { reason } => {
-                let (prev_state, effective_attempts, max_retries) = {
+                let (prev_state, is_service, effective_attempts, max_retries) = {
                     let node = self.nodes.get(node_id).unwrap();
                     (
                         node.state,
+                        node.is_service(),
                         node.attempt.saturating_sub(node.infra_requeues),
                         node.spec.retries,
                     )
                 };
-                if prev_state == NodeState::Dispatched {
+                if is_service && prev_state == NodeState::Stopping {
+                    let node = self.nodes.get_mut(node_id).unwrap();
+                    node.state = NodeState::Succeeded;
+                    node.exit_code = Some(0);
+                    node.finished_ns = Some(now_ns);
+                    node.trace.push(TraceEntry {
+                        timestamp_ns: now_ns,
+                        state: NodeState::Succeeded,
+                        summary: format!(
+                            "Service teardown completed (runner lost while stopping: {reason})"
+                        ),
+                        detail: None,
+                    });
+                    became_terminal = true;
+                } else if prev_state == NodeState::Dispatched {
                     // Step never started on the dead runner: re-queue without burning user retries.
                     self.nodes.get_mut(node_id).unwrap().infra_requeues += 1;
                     self.admit_to_frontier(
@@ -742,11 +759,29 @@ impl RunGraph {
             }
             NodeEvent::Preempted { reason } => {
                 const MAX_PREEMPTIONS: u32 = 3;
-                let can_requeue = {
+                let (prev_state, is_service, can_requeue) = {
                     let node = self.nodes.get(node_id).unwrap();
-                    node.infra_requeues < MAX_PREEMPTIONS
+                    (
+                        node.state,
+                        node.is_service(),
+                        node.infra_requeues < MAX_PREEMPTIONS,
+                    )
                 };
-                if can_requeue {
+                if is_service && prev_state == NodeState::Stopping {
+                    let node = self.nodes.get_mut(node_id).unwrap();
+                    node.state = NodeState::Succeeded;
+                    node.exit_code = Some(0);
+                    node.finished_ns = Some(now_ns);
+                    node.trace.push(TraceEntry {
+                        timestamp_ns: now_ns,
+                        state: NodeState::Succeeded,
+                        summary: format!(
+                            "Service teardown completed (runner preempted while stopping: {reason})"
+                        ),
+                        detail: None,
+                    });
+                    became_terminal = true;
+                } else if can_requeue {
                     self.nodes.get_mut(node_id).unwrap().infra_requeues += 1;
                     self.admit_to_frontier(
                         node_id,
@@ -971,12 +1006,32 @@ impl RunGraph {
             self.evaluate_service_teardowns(now_ns, &mut actions, &mut decisions);
         }
 
-        // 4. Re-evaluate Active Frontier against newly freed runner/GPU slots
+        // 4. Clear pins for any affinity group whose steps are all terminal
+        self.cleanup_finished_pins();
+
+        // 5. Re-evaluate Active Frontier against newly freed runner/GPU slots
         let dispatch_outcome = self.try_dispatch_frontier(runners, now_ns);
         actions.extend(dispatch_outcome.actions);
         decisions.extend(dispatch_outcome.decisions);
 
         Ok(FrontierOutcome { actions, decisions })
+    }
+
+    fn cleanup_finished_pins(&mut self) {
+        let finished_keys: Vec<String> = self
+            .affinity_pins
+            .keys()
+            .filter(|key| {
+                !self.nodes.values().any(|n| {
+                    !n.state.is_terminal()
+                        && n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+                })
+            })
+            .cloned()
+            .collect();
+        for k in finished_keys {
+            self.affinity_pins.remove(&k);
+        }
     }
 
     fn reconcile_unavailable_pins(
@@ -1168,13 +1223,14 @@ impl RunGraph {
                 handled_nodes.insert(id.clone());
             }
 
-            // 1. Release leases and fail any actively running step whose retry/preemption budget is exhausted
+            // 1. Release leases; complete any Stopping service cleanly; fail running steps over budget
             let mut failed_any = false;
             for id in &group_nodes {
-                let (state, assigned_matches, attempt, infra_requeues, retries) = {
+                let (state, is_service, assigned_matches, attempt, infra_requeues, retries) = {
                     let n = &self.nodes[id];
                     (
                         n.state,
+                        n.is_service(),
                         n.assigned_runner.as_deref() == Some(lost_runner_id),
                         n.attempt,
                         n.infra_requeues,
@@ -1192,6 +1248,23 @@ impl RunGraph {
                         | NodeState::Stopping
                 ) {
                     self.release_resource_leases(id, runners, now_ns, &mut decisions);
+                }
+
+                if is_service && state == NodeState::Stopping {
+                    if let Some(node) = self.nodes.get_mut(id) {
+                        node.state = NodeState::Succeeded;
+                        node.exit_code = Some(0);
+                        node.finished_ns = Some(now_ns);
+                        node.trace.push(TraceEntry {
+                            timestamp_ns: now_ns,
+                            state: NodeState::Succeeded,
+                            summary: format!(
+                                "Service teardown completed (runner lost while stopping: {reason})"
+                            ),
+                            detail: None,
+                        });
+                    }
+                    continue;
                 }
 
                 if matches!(

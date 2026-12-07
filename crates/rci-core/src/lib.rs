@@ -1059,4 +1059,127 @@ mod tests {
             Some("rn_linux_x86_64_c")
         );
     }
+
+    #[test]
+    fn stopping_service_completes_cleanly_on_runner_loss() {
+        let toml = r#"
+            [pipeline]
+            name = "stopping-svc"
+            schema_version = 1
+
+            [step.db]
+            kind = "service"
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["postgres"]
+            [step.db.readiness]
+            type = "tcp-port"
+            port = 5432
+
+            [step.test]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "test"]
+            [step.test.dependencies]
+            requires = ["db"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_svc_loss", &spec, &BTreeMap::new(), 1).unwrap();
+        let mut runners = vec![make_runner("rn_linux_x86_64_a", "linux", "x86_64", vec![])];
+
+        graph.try_dispatch_frontier(&mut runners, 10);
+        graph
+            .on_node_event("db", NodeEvent::Started, &mut runners, 11)
+            .unwrap();
+        graph
+            .on_node_event("db", NodeEvent::Ready, &mut runners, 12)
+            .unwrap();
+        graph
+            .on_node_event("test", NodeEvent::Started, &mut runners, 13)
+            .unwrap();
+        graph
+            .on_node_event(
+                "test",
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 5,
+                },
+                &mut runners,
+                14,
+            )
+            .unwrap();
+        assert_eq!(graph.nodes["db"].state, NodeState::Stopping);
+
+        // Runner dies while `db` is already Stopping -> must complete cleanly (not fail or restart `test`)
+        runners[0].status = RunnerStatus::Offline;
+        graph.handle_runner_loss("rn_linux_x86_64_a", false, "heartbeat timeout", &mut runners, 20);
+        assert_eq!(graph.nodes["db"].state, NodeState::Succeeded);
+        assert_eq!(graph.nodes["test"].state, NodeState::Succeeded);
+        assert!(graph.is_finished());
+        assert_eq!(graph.run_status(), "succeeded");
+    }
+
+    #[test]
+    fn finished_affinity_group_clears_pin_for_later_spliced_steps() {
+        let toml = r#"
+            [pipeline]
+            name = "clear-finished-pin"
+            schema_version = 1
+
+            [step.prep]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+
+            [step.driver]
+            target = { os = "linux", arch = "aarch64" }
+            exec = ["true"]
+            capabilities = ["emit-subgraph"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_pin_clear", &spec, &BTreeMap::new(), 1).unwrap();
+        let mut runners = vec![
+            make_runner("rn_linux_x86_64_a", "linux", "x86_64", vec![]),
+            make_runner("rn_linux_aarch64_a", "linux", "aarch64", vec![]),
+        ];
+
+        graph.try_dispatch_frontier(&mut runners, 10);
+        assert_eq!(
+            graph.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_a")
+        );
+
+        // Finish all x86_64 steps -> pin for linux/x86_64 must be cleared
+        graph
+            .on_node_event("prep", NodeEvent::Started, &mut runners, 11)
+            .unwrap();
+        graph
+            .on_node_event(
+                "prep",
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 1,
+                },
+                &mut runners,
+                12,
+            )
+            .unwrap();
+        assert!(!graph.affinity_pins.contains_key("linux/x86_64"));
+
+        // Original x86_64 runner goes offline; a new x86_64 runner is online when driver splices a new step
+        runners[0].status = RunnerStatus::Offline;
+        runners.push(make_runner("rn_linux_x86_64_b", "linux", "x86_64", vec![]));
+
+        let sub_toml = r#"
+            [step.late-x64]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+        "#;
+        let (sub, digest) = SubgraphSpec::parse_toml(sub_toml).unwrap();
+        graph
+            .splice_subgraph("driver", &sub, &digest, &mut runners, 20)
+            .unwrap();
+        assert_eq!(graph.nodes["late-x64"].state, NodeState::Dispatched);
+        assert_eq!(
+            graph.nodes["late-x64"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_b")
+        );
+    }
 }

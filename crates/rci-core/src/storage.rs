@@ -798,6 +798,34 @@ impl SqliteStore {
         Ok(deleted > 0)
     }
 
+    /// Atomically updates only `active_steps` for a runner without overwriting concurrent
+    /// `status`, `admin_status`, or `last_heartbeat_ns` updates.
+    pub fn update_runner_active_steps(&self, runner_id: &str, active_steps: u32) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT record_json FROM runners WHERE runner_id = ?1",
+                params![runner_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| RciError::Storage(e.to_string()))?;
+        let Some(json) = existing else {
+            return Ok(false);
+        };
+        let mut rec: RunnerRecord =
+            serde_json::from_str(&json).map_err(|e| RciError::Storage(e.to_string()))?;
+        rec.active_steps = active_steps;
+        let updated_json =
+            serde_json::to_string(&rec).map_err(|e| RciError::Storage(e.to_string()))?;
+        conn.execute(
+            "UPDATE runners SET record_json = ?1 WHERE runner_id = ?2",
+            params![updated_json, runner_id],
+        )
+        .map_err(|e| RciError::Storage(e.to_string()))?;
+        Ok(true)
+    }
+
     pub fn insert_enrollment_token(
         &self,
         token_hash: &str,

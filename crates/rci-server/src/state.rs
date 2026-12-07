@@ -162,10 +162,9 @@ impl ServerState {
         let (mut graph, init_decisions) = RunGraph::compile(&run_id, &spec, &p75, now)?;
 
         let mut runners = self.store.list_runners()?;
+        let before_slots = snapshot_active_steps(&runners);
         let dispatch_out = graph.try_dispatch_frontier(&mut runners, now);
-        for r in &runners {
-            let _ = self.store.upsert_runner(r);
-        }
+        self.persist_active_step_deltas(&before_slots, &runners);
 
         let snap = graph.snapshot();
         self.store.insert_run(
@@ -228,6 +227,7 @@ impl ServerState {
         };
 
         let mut runners = self.store.list_runners()?;
+        let before_slots = snapshot_active_steps(&runners);
         let mut active_runs = self.active_runs.lock().unwrap();
         let active = active_runs
             .get_mut(&report.run_id)
@@ -339,9 +339,7 @@ impl ServerState {
         let outcome = active
             .graph
             .on_node_event(&report.step_id, report.event, &mut runners, now)?;
-        for r in &runners {
-            let _ = self.store.upsert_runner(r);
-        }
+        self.persist_active_step_deltas(&before_slots, &runners);
 
         self.record_decisions(&report.run_id, outcome.decisions)?;
         self.enqueue_actions(&active.graph, &active.pipeline_env, outcome.actions)?;
@@ -380,6 +378,7 @@ impl ServerState {
         let now = now_ns();
         let (sub, digest) = SubgraphSpec::parse_toml(subgraph_toml)?;
         let mut runners = self.store.list_runners()?;
+        let before_slots = snapshot_active_steps(&runners);
         let mut active_runs = self.active_runs.lock().unwrap();
         let active = active_runs
             .get_mut(run_id)
@@ -387,9 +386,7 @@ impl ServerState {
         let out = active
             .graph
             .splice_subgraph(step_id, &sub, &digest, &mut runners, now)?;
-        for r in &runners {
-            let _ = self.store.upsert_runner(r);
-        }
+        self.persist_active_step_deltas(&before_slots, &runners);
         self.store.append_audit_event(
             &self.signer,
             run_id,
@@ -418,6 +415,7 @@ impl ServerState {
     pub fn tick_frontiers(&self) -> Result<()> {
         let now = now_ns();
         let mut runners = self.store.list_runners()?;
+        let before_slots = snapshot_active_steps(&runners);
         let mut active_runs = self.active_runs.lock().unwrap();
         for (run_id, active) in active_runs.iter_mut() {
             if active.graph.is_finished() {
@@ -432,10 +430,18 @@ impl ServerState {
                 let _ = self.frontier_tx.send(snap);
             }
         }
-        for r in &runners {
-            let _ = self.store.upsert_runner(r);
-        }
+        self.persist_active_step_deltas(&before_slots, &runners);
         Ok(())
+    }
+
+    fn persist_active_step_deltas(&self, before: &HashMap<String, u32>, after: &[RunnerRecord]) {
+        for r in after {
+            if before.get(&r.runner_id).copied() != Some(r.active_steps) {
+                let _ = self
+                    .store
+                    .update_runner_active_steps(&r.runner_id, r.active_steps);
+            }
+        }
     }
 
     pub fn active_gpu_leases(&self) -> Vec<GpuSlotLease> {
@@ -619,6 +625,7 @@ impl ServerState {
         now: u64,
     ) -> Result<()> {
         let mut runners = self.store.list_runners()?;
+        let before_slots = snapshot_active_steps(&runners);
         let mut active_runs = self.active_runs.lock().unwrap();
         let mut any_changed = false;
         for (run_id, active) in active_runs.iter_mut() {
@@ -639,9 +646,7 @@ impl ServerState {
             }
         }
         if any_changed {
-            for r in &runners {
-                let _ = self.store.upsert_runner(r);
-            }
+            self.persist_active_step_deltas(&before_slots, &runners);
         }
         Ok(())
     }
@@ -654,6 +659,7 @@ impl ServerState {
         now: u64,
     ) -> Result<()> {
         let mut runners = self.store.list_runners()?;
+        let before_slots = snapshot_active_steps(&runners);
         let mut active_runs = self.active_runs.lock().unwrap();
         let mut any_changed = false;
         for (run_id, active) in active_runs.iter_mut() {
@@ -687,9 +693,7 @@ impl ServerState {
             any_changed = true;
         }
         if any_changed {
-            for r in &runners {
-                let _ = self.store.upsert_runner(r);
-            }
+            self.persist_active_step_deltas(&before_slots, &runners);
         }
         Ok(())
     }
@@ -751,6 +755,8 @@ impl ServerState {
         if marked_offline.is_empty() {
             return Ok(marked_offline);
         }
+
+        let before_slots = snapshot_active_steps(&runners);
 
         // Drop unpolled dispatches targeted at now-offline runners (keep pending_stops so
         // if a partitioned runner reconnects it still receives cancellation for old attempts).
@@ -864,9 +870,7 @@ impl ServerState {
             }
         }
 
-        for r in &runners {
-            let _ = self.store.upsert_runner(r);
-        }
+        self.persist_active_step_deltas(&before_slots, &runners);
 
         Ok(marked_offline)
     }
@@ -883,6 +887,7 @@ impl ServerState {
     ) -> Result<RunnerInterruptResponse> {
         let now = now_ns();
         let mut runners = self.store.list_runners()?;
+        let before_slots = snapshot_active_steps(&runners);
         let mut cordoned = false;
 
         if let Some(runner) = runners
@@ -1033,9 +1038,7 @@ impl ServerState {
                 let _ = self.frontier_tx.send(snap);
             }
 
-            for r in &runners {
-                let _ = self.store.upsert_runner(r);
-            }
+            self.persist_active_step_deltas(&before_slots, &runners);
         }
 
         Ok(RunnerInterruptResponse {
@@ -1083,6 +1086,13 @@ impl ServerState {
         }
         Ok(removed)
     }
+}
+
+fn snapshot_active_steps(runners: &[RunnerRecord]) -> HashMap<String, u32> {
+    runners
+        .iter()
+        .map(|r| (r.runner_id.clone(), r.active_steps))
+        .collect()
 }
 
 pub fn mint_enrollment_token(store: &SqliteStore, ttl_secs: u64) -> Result<String> {
@@ -1828,5 +1838,38 @@ mod tests {
             .unwrap();
         assert_eq!(uncordoned.status, RunnerStatus::Online);
         assert_eq!(uncordoned.admin_status, None);
+    }
+
+    #[test]
+    fn active_step_delta_writeback_preserves_concurrent_cordon() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let now = now_ns();
+
+        let r = test_runner("rn_linux_x86_64_live", "linux", "x86_64", now);
+        state.store.upsert_runner(&r).unwrap();
+
+        let before = snapshot_active_steps(&[r.clone()]);
+        // Concurrent operator cordon happens in SQLite while a handler holds a stale RunnerRecord snapshot
+        state
+            .store
+            .update_runner_status("rn_linux_x86_64_live", RunnerStatus::Cordoned)
+            .unwrap();
+
+        // Handler finishes and persists only active_steps delta on its stale copy (which still said Online)
+        let mut stale = r;
+        stale.active_steps = 1;
+        state.persist_active_step_deltas(&before, &[stale]);
+
+        let current = state
+            .store
+            .list_runners()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.runner_id == "rn_linux_x86_64_live")
+            .unwrap();
+        assert_eq!(current.active_steps, 1);
+        assert_eq!(current.status, RunnerStatus::Cordoned);
+        assert_eq!(current.admin_status, Some(RunnerStatus::Cordoned));
     }
 }
