@@ -2,6 +2,9 @@ pub mod config;
 pub mod provider;
 pub mod scaler;
 
+#[cfg(feature = "aws-ec2")]
+pub mod aws_ec2;
+
 use std::sync::Arc;
 use std::time::Duration;
 

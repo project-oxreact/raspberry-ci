@@ -31,6 +31,7 @@ pub struct FakeClock {
     now: AtomicU64,
 }
 
+#[allow(dead_code)]
 impl FakeClock {
     pub fn new(initial_ns: u64) -> Self {
         Self {
@@ -38,13 +39,11 @@ impl FakeClock {
         }
     }
 
-    #[allow(dead_code)]
     pub fn advance_secs(&self, secs: u64) {
         self.now
             .fetch_add(secs.saturating_mul(1_000_000_000), Ordering::SeqCst);
     }
 
-    #[allow(dead_code)]
     pub fn set_ns(&self, ns: u64) {
         self.now.store(ns, Ordering::SeqCst);
     }
@@ -207,7 +206,7 @@ impl CapacityProvider for FakeCapacityProvider {
                 .filter(|i| i.server_id == sid && i.state.is_live())
                 .cloned()
                 .collect();
-            out.sort_by(|a, b| a.launched_at_ns.cmp(&b.launched_at_ns));
+            out.sort_by_key(|a| a.launched_at_ns);
             Ok(out)
         })
     }

@@ -141,6 +141,17 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "aws-ec2")]
+async fn start_elastic_provider(
+    state: Arc<ServerState>,
+    cfg: elastic::config::ElasticConfig,
+) -> Result<()> {
+    let provider = elastic::aws_ec2::AwsEc2Provider::new(cfg.aws.clone()).await?;
+    let clock = Arc::new(elastic::provider::SystemClock);
+    elastic::spawn_elastic_scaler(state, cfg, provider, clock)
+}
+
+#[cfg(not(feature = "aws-ec2"))]
 async fn start_elastic_provider(
     _state: Arc<ServerState>,
     _cfg: elastic::config::ElasticConfig,
