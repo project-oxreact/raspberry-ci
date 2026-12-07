@@ -331,6 +331,7 @@ impl PipelineSpec {
         for (name, step) in &spec.steps {
             validate_step(name, step)?;
         }
+        validate_affinity_groups(&spec.steps)?;
 
         let digest = sha256_hex(raw.as_bytes());
         Ok((spec, format!("sha256:{digest}")))
@@ -344,9 +345,34 @@ impl SubgraphSpec {
         for (name, step) in &spec.steps {
             validate_step(name, step)?;
         }
+        validate_affinity_groups(&spec.steps)?;
         let digest = sha256_hex(raw.as_bytes());
         Ok((spec, format!("sha256:{digest}")))
     }
+}
+
+pub fn validate_affinity_groups(steps: &BTreeMap<String, StepSpec>) -> Result<()> {
+    let mut group_targets: BTreeMap<String, (String, TargetTuple)> = BTreeMap::new();
+    for (name, step) in steps {
+        let Some(key) = step.effective_affinity_key() else {
+            continue;
+        };
+        let Some(target) = &step.target else {
+            continue;
+        };
+        if let Some((first_step, first_target)) = group_targets.get(&key) {
+            if first_target != target {
+                return Err(RciError::PipelineValidation(format!(
+                    "affinity group `{key}` spans multiple targets: step `{first_step}` targets `{}` while step `{name}` targets `{}`",
+                    first_target.display_key(),
+                    target.display_key()
+                )));
+            }
+        } else {
+            group_targets.insert(key, (name.clone(), target.clone()));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_step(name: &str, step: &StepSpec) -> Result<()> {

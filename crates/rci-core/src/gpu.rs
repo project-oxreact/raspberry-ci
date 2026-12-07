@@ -163,6 +163,10 @@ pub enum SlotMatchResult {
     Waiting {
         reason: String,
     },
+    /// The step is pinned to a runner whose static hardware/target can never satisfy it.
+    Incompatible {
+        reason: String,
+    },
 }
 
 /// Stateless matcher that evaluates candidate runners and currently active GPU leases.
@@ -175,7 +179,26 @@ impl GpuSlotMatcher {
         runners: &[RunnerRecord],
         active_leases: &[GpuSlotLease],
     ) -> SlotMatchResult {
-        Self::match_step_with_affinity(target, resources, runners, active_leases, None)
+        Self::match_step_with_affinity(target, resources, runners, active_leases, None, &[])
+    }
+
+    pub fn runner_satisfies_gpu_hardware(runner: &RunnerRecord, req: &ResourceSpec) -> bool {
+        if req.gpu == 0 {
+            return true;
+        }
+        let min_vram = req.gpu_vram_min_bytes().ok().flatten().unwrap_or(0);
+        let matching = runner
+            .gpus
+            .iter()
+            .filter(|g| {
+                let api_ok = match req.gpu_api {
+                    Some(api) => g.supported_apis.contains(&api),
+                    None => true,
+                };
+                api_ok && g.vram_total_bytes >= min_vram
+            })
+            .count();
+        matching >= req.gpu as usize
     }
 
     pub fn match_step_with_affinity(
@@ -184,6 +207,7 @@ impl GpuSlotMatcher {
         runners: &[RunnerRecord],
         active_leases: &[GpuSlotLease],
         pinned_runner: Option<&str>,
+        group_hardware_reqs: &[ResourceSpec],
     ) -> SlotMatchResult {
         let min_vram = resources.gpu_vram_min_bytes().ok().flatten().unwrap_or(0);
 
@@ -201,8 +225,18 @@ impl GpuSlotMatcher {
             if let Some(t) = target
                 && &runner.target != t
             {
-                return SlotMatchResult::Waiting {
-                    reason: format!("pinned_runner_target_mismatch[{pinned_id}]"),
+                return SlotMatchResult::Incompatible {
+                    reason: format!(
+                        "pinned_runner_target_mismatch[{pinned_id}]: runner is {}, step requires {}",
+                        runner.target.display_key(),
+                        t.display_key()
+                    ),
+                };
+            }
+            if resources.gpu > 0 && !Self::runner_satisfies_gpu_hardware(runner, resources) {
+                let api_str = resources.gpu_api.map(|a| a.as_str()).unwrap_or("any");
+                return SlotMatchResult::Incompatible {
+                    reason: format!("no_capable_gpu[{api_str}] on pinned runner {pinned_id}"),
                 };
             }
             if runner.active_steps >= runner.max_concurrent_steps {
@@ -239,11 +273,39 @@ impl GpuSlotMatcher {
             };
         }
 
+        // Filter candidates so an affinity pin satisfies every step's GPU hardware in the group
+        let group_capable: Vec<&RunnerRecord> = if group_hardware_reqs.is_empty() {
+            target_runners
+        } else {
+            let filtered: Vec<&RunnerRecord> = target_runners
+                .into_iter()
+                .filter(|r| {
+                    group_hardware_reqs
+                        .iter()
+                        .all(|req| Self::runner_satisfies_gpu_hardware(r, req))
+                })
+                .collect();
+            if filtered.is_empty() {
+                let target_str = target
+                    .map(|t| t.display_key())
+                    .unwrap_or_else(|| "any".to_string());
+                let api_str = group_hardware_reqs
+                    .iter()
+                    .find_map(|r| r.gpu_api)
+                    .map(|a| a.as_str())
+                    .unwrap_or("any");
+                return SlotMatchResult::Waiting {
+                    reason: format!("no_capable_gpu[{api_str}] on {target_str}"),
+                };
+            }
+            filtered
+        };
+
         let mut saw_capable_gpu_hardware = false;
         let mut saw_capacity_busy = false;
 
         // Prefer on-prem runners over elastic overflow runners; within each tier pick least busy
-        let mut candidates = target_runners;
+        let mut candidates = group_capable;
         candidates.sort_by_key(|r| (r.is_elastic(), r.active_steps, r.runner_id.clone()));
 
         for runner in candidates {

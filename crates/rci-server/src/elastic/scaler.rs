@@ -580,6 +580,15 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
                     {
                         continue;
                     }
+                    // Never launch CPU-only EC2 Spot instances for an affinity group that contains GPU steps
+                    let group_needs_gpu = active.graph.nodes.values().any(|other| {
+                        !other.state.is_terminal()
+                            && other.spec.resources.gpu > 0
+                            && other.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+                    });
+                    if group_needs_gpu {
+                        continue;
+                    }
                     // At most 1 instance can take an unpinned affinity group within a single run
                     if !counted_affinity_groups.insert((run_id.clone(), key)) {
                         continue;
@@ -735,10 +744,12 @@ mod tests {
 
             [step.x64-a]
             target = { os = "linux", arch = "x86_64" }
+            affinity = "none"
             exec = ["cargo", "build"]
 
             [step.x64-b]
             target = { os = "linux", arch = "x86_64" }
+            affinity = "none"
             exec = ["cargo", "test"]
 
             [step.arm-a]
@@ -747,10 +758,16 @@ mod tests {
 
             [step.gpu-only]
             target = { os = "linux", arch = "x86_64" }
+            affinity = "gpu-track"
             exec = ["cargo", "test", "gpu"]
             [step.gpu-only.resources]
             gpu = 1
             gpu_api = "vulkan"
+
+            [step.gpu-track-checkout]
+            target = { os = "linux", arch = "x86_64" }
+            affinity = "gpu-track"
+            exec = ["git", "fetch"]
         "#;
         state
             .create_run(toml, "test", None, None, BTreeMap::new())

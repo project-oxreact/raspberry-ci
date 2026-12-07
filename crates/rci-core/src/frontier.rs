@@ -496,12 +496,36 @@ impl RunGraph {
                 .as_deref()
                 .and_then(|k| self.affinity_pins.get(k).map(String::as_str));
 
+            let (effective_target, group_gpu_reqs) = if pinned_runner.is_none()
+                && let Some(key) = affinity_key.as_deref()
+            {
+                let mut g_target = target.clone();
+                let mut g_reqs = Vec::new();
+                for n in self.nodes.values() {
+                    if n.state.is_terminal() {
+                        continue;
+                    }
+                    if n.spec.effective_affinity_key().as_deref() == Some(key) {
+                        if g_target.is_none() && n.spec.target.is_some() {
+                            g_target = n.spec.target.clone();
+                        }
+                        if n.spec.resources.gpu > 0 {
+                            g_reqs.push(n.spec.resources.clone());
+                        }
+                    }
+                }
+                (g_target, g_reqs)
+            } else {
+                (target.clone(), Vec::new())
+            };
+
             match GpuSlotMatcher::match_step_with_affinity(
-                target.as_ref(),
+                effective_target.as_ref(),
                 &resources,
                 runners,
                 &self.active_leases,
                 pinned_runner,
+                &group_gpu_reqs,
             ) {
                 SlotMatchResult::Matched {
                     runner_id,
@@ -592,6 +616,28 @@ impl RunGraph {
                             });
                         }
                     }
+                }
+                SlotMatchResult::Incompatible { reason } => {
+                    if let Some(node) = self.nodes.get_mut(&step_id) {
+                        node.state = NodeState::Failed;
+                        node.finished_ns = Some(now_ns);
+                        node.waiting_reason = None;
+                        node.failure_reason = Some(reason.clone());
+                        node.trace.push(TraceEntry {
+                            timestamp_ns: now_ns,
+                            state: NodeState::Failed,
+                            summary: format!("Failed: incompatible pinned runner ({reason})"),
+                            detail: None,
+                        });
+                    }
+                    decisions.push(SchedulerDecision {
+                        step_id: Some(step_id.clone()),
+                        decision_type: "sys.scheduler.incompatible_pin".to_string(),
+                        reason: reason.clone(),
+                        timestamp_ns: now_ns,
+                    });
+                    self.relax_terminal_failure_edges(&step_id, &reason, now_ns, &mut decisions);
+                    self.evaluate_service_teardowns(now_ns, &mut actions, &mut decisions);
                 }
             }
         }
@@ -1354,6 +1400,13 @@ impl RunGraph {
                 }
             }
         }
+
+        // Validate combined affinity groups do not span multiple targets
+        let all_specs: BTreeMap<String, StepSpec> = candidate_nodes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.spec.clone()))
+            .collect();
+        crate::pipeline::validate_affinity_groups(&all_specs)?;
 
         let topo = kahn_topo_sort(&candidate_nodes, &candidate_edges)?;
 

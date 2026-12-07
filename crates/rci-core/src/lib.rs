@@ -861,4 +861,135 @@ mod tests {
         assert!(assigned_runners.contains("rn_linux_x86_64_a"));
         assert!(assigned_runners.contains("rn_linux_x86_64_b"));
     }
+
+    #[test]
+    fn review_gpu_step_pins_group_to_gpu_capable_runner() {
+        let toml = r#"
+            [pipeline]
+            name = "gpu-pin"
+            schema_version = 1
+
+            [step.checkout]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["git", "fetch"]
+
+            [step.gpu-hw]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["vulkaninfo"]
+            [step.gpu-hw.resources]
+            gpu = 1
+            gpu_api = "vulkan"
+            gpu_exclusive = true
+            [step.gpu-hw.dependencies]
+            requires = ["checkout"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_gpu", &spec, &BTreeMap::new(), 1).unwrap();
+        let gpu0 = GpuDevice {
+            device_id: "pci:0".to_string(),
+            index: 0,
+            vendor: GpuVendor::Amd,
+            model: "x".to_string(),
+            driver: "y".to_string(),
+            vram_total_bytes: 8 << 30,
+            vram_free_bytes: 8 << 30,
+            supported_apis: vec![GpuApi::Vulkan],
+        };
+        // "rn_..._a_new" (no GPU) sorts before "rn_..._b_ws" (GPU workstation),
+        // but the group includes `gpu-hw` so `checkout` MUST pin to the GPU workstation.
+        let mut runners = vec![
+            make_runner("rn_linux_x86_64_a_new", "linux", "x86_64", vec![]),
+            make_runner("rn_linux_x86_64_b_ws", "linux", "x86_64", vec![gpu0]),
+        ];
+        graph.try_dispatch_frontier(&mut runners, 10);
+        assert_eq!(
+            graph.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_b_ws")
+        );
+        graph
+            .on_node_event("checkout", NodeEvent::Started, &mut runners, 11)
+            .unwrap();
+        graph
+            .on_node_event(
+                "checkout",
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 1,
+                },
+                &mut runners,
+                12,
+            )
+            .unwrap();
+        assert_eq!(graph.nodes["gpu-hw"].state, NodeState::Dispatched);
+        assert_eq!(
+            graph.nodes["gpu-hw"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_b_ws")
+        );
+    }
+
+    #[test]
+    fn review_cross_target_custom_key_rejected_at_parse() {
+        let toml = r#"
+            [pipeline]
+            name = "xkey"
+            schema_version = 1
+
+            [step.x]
+            target = { os = "linux", arch = "x86_64" }
+            affinity = "build"
+            exec = ["true"]
+
+            [step.y]
+            target = { os = "linux", arch = "aarch64" }
+            affinity = "build"
+            exec = ["true"]
+        "#;
+        let err = PipelineSpec::parse_toml(toml).unwrap_err();
+        assert!(
+            err.to_string().contains("spans multiple targets"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn incompatible_pinned_gpu_step_fails_fast_instead_of_hanging() {
+        let toml = r#"
+            [pipeline]
+            name = "splice-gpu-into-cpu-pin"
+            schema_version = 1
+
+            [step.discover]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["echo", "discover"]
+            capabilities = ["emit-subgraph"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_incompat", &spec, &BTreeMap::new(), 1).unwrap();
+        let mut runners = vec![make_runner("rn_linux_x86_64_cpu", "linux", "x86_64", vec![])];
+        graph.try_dispatch_frontier(&mut runners, 2);
+        graph
+            .on_node_event("discover", NodeEvent::Started, &mut runners, 3)
+            .unwrap();
+
+        // Dynamically splice a GPU-requiring step into the already CPU-pinned group
+        let sub_toml = r#"
+            [step.gpu-late]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["vulkaninfo"]
+            [step.gpu-late.resources]
+            gpu = 1
+            gpu_api = "vulkan"
+        "#;
+        let (sub, digest) = SubgraphSpec::parse_toml(sub_toml).unwrap();
+        graph
+            .splice_subgraph("discover", &sub, &digest, &mut runners, 4)
+            .unwrap();
+        assert_eq!(graph.nodes["gpu-late"].state, NodeState::Failed);
+        assert!(
+            graph.nodes["gpu-late"]
+                .failure_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("no_capable_gpu"))
+        );
+    }
 }
