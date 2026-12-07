@@ -765,15 +765,17 @@ async fn broker_heartbeat(
     let now = now_ns();
     req.runner.last_heartbeat_ns = now;
 
-    // Preserve operator cordon/drain status if runner already registered,
+    // Preserve operator cordon/drain admin status even across Offline reaps,
     // and audit recovery if a previously offline runner resumes heartbeats.
     let mut recovered_from_offline = false;
     if let Ok(existing) = state.store.list_runners()
         && let Some(prev) = existing.iter().find(|r| r.runner_id == req.runner.runner_id)
     {
-        if matches!(prev.status, RunnerStatus::Cordoned | RunnerStatus::Draining) {
-            req.runner.status = prev.status;
-        } else if prev.status == RunnerStatus::Offline {
+        if let Some(admin) = prev.effective_admin_status() {
+            req.runner.status = admin;
+            req.runner.admin_status = Some(admin);
+        }
+        if prev.status == RunnerStatus::Offline {
             recovered_from_offline = true;
         }
     }
@@ -953,5 +955,102 @@ fn serve_asset_inner(path: &str) -> Response {
             "<!doctype html><html><body style='background:#0B0D0F;color:#E5E7EB;font-family:monospace;padding:24px'><h1>Raspberry CI (rci-server)</h1><p>API online at <code>/v1/info</code>. Build <code>ui/</code> to embed the full operator console.</p></body></html>",
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use rci_core::gpu::RunnerRecord;
+    use rci_core::pipeline::TargetTuple;
+    use tower::ServiceExt;
+
+    fn sample_runner(id: &str, last_hb_ns: u64) -> RunnerRecord {
+        RunnerRecord {
+            runner_id: id.to_string(),
+            hostname: id.to_string(),
+            target: TargetTuple {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+            },
+            cert_fingerprint: "sha256:test".to_string(),
+            pubkey_hex: "00".repeat(32),
+            supervision_driver: "cgroups-v2".to_string(),
+            workspace_fs: "ext4".to_string(),
+            cpu_cores: 8,
+            memory_total_bytes: 16 << 30,
+            memory_used_bytes: 1 << 30,
+            load_avg_1m: 0.1,
+            max_concurrent_steps: 1,
+            active_steps: 0,
+            gpus: vec![],
+            status: RunnerStatus::Online,
+            admin_status: None,
+            last_heartbeat_ns: last_hb_ns,
+            labels: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_cordon_survives_reap_and_heartbeat_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let app = build_router(state.clone());
+
+        let t0 = 1_000_000_000_000u64;
+        let rid = "rn_linux_x86_64_http1";
+        let r = sample_runner(rid, t0);
+        state.store.upsert_runner(&r).unwrap();
+
+        // 1. Operator cordons runner via HTTP route
+        let cordon_req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/fleet/runners/{rid}/cordon"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&FleetActionRequest {
+                    reason: Some("maintenance".to_string()),
+                    actor: Some("operator".to_string()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let cordon_resp = app.clone().oneshot(cordon_req).await.unwrap();
+        assert_eq!(cordon_resp.status(), StatusCode::OK);
+
+        // 2. Runner misses heartbeats and is reaped to Offline
+        let timeout_ns = 300 * 1_000_000_000;
+        let reaped = state
+            .reap_stale_runners(t0 + timeout_ns + 1_000_000_000, timeout_ns)
+            .unwrap();
+        assert_eq!(reaped, vec![rid.to_string()]);
+
+        // 3. Runner reconnects and self-reports Online via HTTP /v1/broker/heartbeat
+        let hb_req = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: sample_runner(rid, now_ns()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let hb_resp = app.clone().oneshot(hb_req).await.unwrap();
+        assert_eq!(hb_resp.status(), StatusCode::OK);
+
+        // Runner MUST remain Cordoned (admin_status restored), not silently Online!
+        let stored = state
+            .store
+            .list_runners()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.runner_id == rid)
+            .unwrap();
+        assert_eq!(stored.status, RunnerStatus::Cordoned);
+        assert_eq!(stored.admin_status, Some(RunnerStatus::Cordoned));
     }
 }

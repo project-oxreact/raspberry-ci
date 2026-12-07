@@ -74,6 +74,7 @@ pub async fn run_pipeline_locally(
         active_steps: 0,
         gpus: host_gpus.clone(),
         status: RunnerStatus::Online,
+        admin_status: None,
         last_heartbeat_ns: now_ns(),
         labels: BTreeMap::new(),
     }];

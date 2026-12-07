@@ -693,6 +693,7 @@ mod tests {
             active_steps,
             gpus: vec![],
             status: RunnerStatus::Online,
+            admin_status: None,
             last_heartbeat_ns: now,
             labels,
         }

@@ -53,6 +53,7 @@ pub struct ServerState {
     pub active_runs: Mutex<HashMap<String, ActiveRun>>,
     pub broker: Mutex<BrokerQueues>,
     pub frontier_tx: broadcast::Sender<FrontierSnapshot>,
+    pub started_at_ns: u64,
 }
 
 impl ServerState {
@@ -139,6 +140,7 @@ impl ServerState {
             active_runs: Mutex::new(HashMap::new()),
             broker: Mutex::new(BrokerQueues::new()),
             frontier_tx,
+            started_at_ns: now_ns(),
         }))
     }
 
@@ -597,6 +599,19 @@ impl ServerState {
         Ok(updated)
     }
 
+    /// Same as `reap_stale_runners`, except enforces a one-timeout grace window after server boot
+    /// so a rebooted/upgraded control plane does not immediately reap runners before they reconnect.
+    pub fn reap_stale_runners_respecting_boot_grace(
+        &self,
+        now_ns: u64,
+        timeout_ns: u64,
+    ) -> Result<Vec<String>> {
+        if now_ns.saturating_sub(self.started_at_ns) < timeout_ns {
+            return Ok(Vec::new());
+        }
+        self.reap_stale_runners(now_ns, timeout_ns)
+    }
+
     /// Marks runners whose heartbeats have stopped for longer than `timeout_ns` as `Offline`,
     /// drops any unpolled dispatches for them, re-queues steps dispatched to them that never
     /// started, and retries or fails steps that were actively running on them.
@@ -609,6 +624,9 @@ impl ServerState {
                 continue;
             }
             if now_ns.saturating_sub(runner.last_heartbeat_ns) > timeout_ns {
+                if let Some(admin) = runner.effective_admin_status() {
+                    runner.admin_status = Some(admin);
+                }
                 runner.status = RunnerStatus::Offline;
                 runner.active_steps = 0;
                 self.store.upsert_runner(runner)?;
@@ -753,6 +771,7 @@ impl ServerState {
             .find(|r| r.runner_id == notice.runner_id)
         {
             runner.status = RunnerStatus::Cordoned;
+            runner.admin_status = Some(RunnerStatus::Cordoned);
             self.store.upsert_runner(runner)?;
             cordoned = true;
             self.store.append_audit_event(
@@ -971,6 +990,7 @@ mod tests {
             active_steps: 0,
             gpus: vec![],
             status: RunnerStatus::Online,
+            admin_status: None,
             last_heartbeat_ns: last_hb_ns,
             labels: BTreeMap::new(),
         }
@@ -1616,5 +1636,65 @@ mod tests {
         );
         assert_eq!(s.nodes["build"].state, NodeState::Pending);
         assert_eq!(s.nodes["build"].assigned_runner, None);
+    }
+
+    #[test]
+    fn cordon_survives_offline_reap_and_heartbeat_return_and_boot_grace_protects_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let timeout_ns: u64 = 300 * 1_000_000_000;
+
+        // Runner with old heartbeat from before server reboot
+        let stale_before_boot = state.started_at_ns.saturating_sub(timeout_ns * 2);
+        let r = test_runner("rn_linux_x86_64_cordoned", "linux", "x86_64", stale_before_boot);
+        state.store.upsert_runner(&r).unwrap();
+
+        // Operator cordons the runner
+        let cordoned = state
+            .update_runner_status_audited(
+                "rn_linux_x86_64_cordoned",
+                RunnerStatus::Cordoned,
+                "operator",
+                Some("maintenance".to_string()),
+            )
+            .unwrap();
+        assert_eq!(cordoned.status, RunnerStatus::Cordoned);
+        assert_eq!(cordoned.admin_status, Some(RunnerStatus::Cordoned));
+
+        // Boot grace prevents reaping right after server start
+        let reaped_at_boot = state
+            .reap_stale_runners_respecting_boot_grace(state.started_at_ns + 10_000_000_000, timeout_ns)
+            .unwrap();
+        assert!(reaped_at_boot.is_empty());
+
+        // After the boot grace window passes, the stale runner is marked Offline while keeping admin_status
+        let after_grace = state.started_at_ns + timeout_ns + 5_000_000_000;
+        let reaped = state
+            .reap_stale_runners_respecting_boot_grace(after_grace, timeout_ns)
+            .unwrap();
+        assert_eq!(reaped, vec!["rn_linux_x86_64_cordoned".to_string()]);
+
+        let stored = state
+            .store
+            .list_runners()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.runner_id == "rn_linux_x86_64_cordoned")
+            .unwrap();
+        assert_eq!(stored.status, RunnerStatus::Offline);
+        assert_eq!(stored.admin_status, Some(RunnerStatus::Cordoned));
+        assert_eq!(stored.effective_admin_status(), Some(RunnerStatus::Cordoned));
+
+        // Explicit uncordon clears admin_status
+        let uncordoned = state
+            .update_runner_status_audited(
+                "rn_linux_x86_64_cordoned",
+                RunnerStatus::Online,
+                "operator",
+                None,
+            )
+            .unwrap();
+        assert_eq!(uncordoned.status, RunnerStatus::Online);
+        assert_eq!(uncordoned.admin_status, None);
     }
 }

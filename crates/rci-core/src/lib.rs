@@ -101,6 +101,7 @@ mod tests {
             active_steps: 0,
             gpus,
             status: RunnerStatus::Online,
+            admin_status: None,
             last_heartbeat_ns: 1,
             labels: BTreeMap::new(),
         }

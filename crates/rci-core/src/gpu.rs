@@ -144,6 +144,10 @@ pub struct RunnerRecord {
     pub active_steps: u32,
     pub gpus: Vec<GpuDevice>,
     pub status: RunnerStatus,
+    /// Persistent operator/scaler administrative status (`Cordoned` or `Draining`),
+    /// preserved independently of liveness (`Offline`) across heartbeat timeouts and reconnects.
+    #[serde(default)]
+    pub admin_status: Option<RunnerStatus>,
     pub last_heartbeat_ns: u64,
     pub labels: BTreeMap<String, String>,
 }
@@ -151,6 +155,13 @@ pub struct RunnerRecord {
 impl RunnerRecord {
     pub fn is_elastic(&self) -> bool {
         self.labels.get("elastic").is_some_and(|v| v == "true")
+    }
+
+    pub fn effective_admin_status(&self) -> Option<RunnerStatus> {
+        self.admin_status.or_else(|| {
+            matches!(self.status, RunnerStatus::Cordoned | RunnerStatus::Draining)
+                .then_some(self.status)
+        })
     }
 }
 

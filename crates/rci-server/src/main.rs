@@ -162,14 +162,17 @@ async fn start_elastic_provider(
 }
 
 /// Periodically marks runners offline when heartbeats stop and recovers their steps.
+/// Waits one full `timeout_secs` boot grace period before the first reap so runners
+/// have time to reconnect after a control-plane restart or upgrade.
 fn spawn_heartbeat_monitor(state: Arc<ServerState>, timeout_secs: u64) {
     let timeout_ns = timeout_secs.saturating_mul(1_000_000_000);
     let interval = Duration::from_secs((timeout_secs / 4).clamp(1, 5));
     tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
         let mut ticker = tokio::time::interval(interval);
         loop {
             ticker.tick().await;
-            match state.reap_stale_runners(now_ns(), timeout_ns) {
+            match state.reap_stale_runners_respecting_boot_grace(now_ns(), timeout_ns) {
                 Ok(reaped) if !reaped.is_empty() => {
                     tracing::warn!(runners = ?reaped, timeout_secs, "marked stale runners offline");
                 }
@@ -198,12 +201,13 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
             let gpus = discover_gpus();
             let (cores, mem_total, mem_used, load) = probe_host_metrics();
             let mut status = RunnerStatus::Online;
-            if let Ok(existing) = state.store.list_runners() {
-                if let Some(prev) = existing.iter().find(|r| r.runner_id == runner_id) {
-                    if matches!(prev.status, RunnerStatus::Cordoned | RunnerStatus::Draining) {
-                        status = prev.status;
-                    }
-                }
+            let mut admin_status = None;
+            if let Ok(existing) = state.store.list_runners()
+                && let Some(prev) = existing.iter().find(|r| r.runner_id == runner_id)
+                && let Some(admin) = prev.effective_admin_status()
+            {
+                status = admin;
+                admin_status = Some(admin);
             }
             let record = RunnerRecord {
                 runner_id: runner_id.clone(),
@@ -221,6 +225,7 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
                 active_steps: active_steps.load(Ordering::Relaxed),
                 gpus: gpus.clone(),
                 status,
+                admin_status,
                 last_heartbeat_ns: now_ns(),
                 labels: BTreeMap::from([("mode".to_string(), "embedded".to_string())]),
             };

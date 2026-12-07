@@ -762,7 +762,29 @@ impl SqliteStore {
             .iter_mut()
             .find(|r| r.runner_id == runner_id)
             .ok_or_else(|| RciError::NotFound(format!("runner {runner_id}")))?;
-        runner.status = status;
+        match status {
+            RunnerStatus::Cordoned | RunnerStatus::Draining => {
+                runner.admin_status = Some(status);
+                if runner.status != RunnerStatus::Offline {
+                    runner.status = status;
+                }
+            }
+            RunnerStatus::Online => {
+                runner.admin_status = None;
+                runner.status = RunnerStatus::Online;
+            }
+            RunnerStatus::Offline => {
+                if runner.admin_status.is_none()
+                    && matches!(
+                        runner.status,
+                        RunnerStatus::Cordoned | RunnerStatus::Draining
+                    )
+                {
+                    runner.admin_status = Some(runner.status);
+                }
+                runner.status = RunnerStatus::Offline;
+            }
+        }
         let cloned = runner.clone();
         self.upsert_runner(&cloned)?;
         Ok(cloned)

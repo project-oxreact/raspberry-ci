@@ -306,6 +306,7 @@ async fn run_daemon(
             } else {
                 RunnerStatus::Online
             },
+            admin_status: None,
             last_heartbeat_ns: now_ns(),
             labels: cfg.labels.clone(),
         };
