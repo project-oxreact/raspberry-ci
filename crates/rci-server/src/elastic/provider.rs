@@ -8,6 +8,8 @@ use anyhow::Result;
 use rci_core::now_ns;
 use rci_core::pipeline::TargetTuple;
 
+use crate::elastic::config::instance_type_vcpus;
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Injectable clock for deterministic autoscaling tests.
@@ -70,12 +72,33 @@ impl InstanceState {
     }
 }
 
+#[derive(Debug)]
+pub enum LaunchError {
+    /// Transient Spot capacity or vCPU quota limit reached; scaler backs off cleanly.
+    NoCapacity(String),
+    /// Unexpected provider error (network, auth, misconfiguration).
+    #[allow(dead_code)]
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoCapacity(msg) => write!(f, "no Spot capacity/quota available: {msg}"),
+            Self::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
 #[derive(Debug, Clone)]
 pub struct ManagedInstance {
     pub instance_id: String,
     pub runner_id: String,
     pub target: TargetTuple,
     pub instance_type: String,
+    pub vcpus: u32,
     pub state: InstanceState,
     pub launched_at_ns: u64,
     pub server_id: String,
@@ -93,7 +116,10 @@ pub struct LaunchRequest {
 
 /// Abstraction over cloud capacity backends (EC2 Spot in production, in-memory fake in tests).
 pub trait CapacityProvider: Send + Sync {
-    fn launch(&self, req: LaunchRequest) -> BoxFuture<'_, Result<ManagedInstance>>;
+    fn launch(
+        &self,
+        req: LaunchRequest,
+    ) -> BoxFuture<'_, std::result::Result<ManagedInstance, LaunchError>>;
     fn terminate(&self, instance_id: &str) -> BoxFuture<'_, Result<()>>;
     fn list_managed(&self, server_id: &str) -> BoxFuture<'_, Result<Vec<ManagedInstance>>>;
 }
@@ -105,6 +131,8 @@ struct FakeProviderState {
     launches: Vec<LaunchRequest>,
     terminations: Vec<String>,
     fail_next_launch: Option<String>,
+    fail_next_launch_no_capacity: Option<String>,
+    instance_type_by_arch: HashMap<String, String>,
 }
 
 /// In-memory fake `CapacityProvider` for deterministic unit testing of scaling logic.
@@ -123,6 +151,14 @@ impl FakeCapacityProvider {
         }
     }
 
+    pub fn set_instance_type(&self, arch: impl Into<String>, instance_type: impl Into<String>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .instance_type_by_arch
+            .insert(arch.into(), instance_type.into());
+    }
+
     pub fn seed_instance(&self, inst: ManagedInstance) {
         self.inner
             .lock()
@@ -133,6 +169,10 @@ impl FakeCapacityProvider {
 
     pub fn fail_next_launch(&self, msg: impl Into<String>) {
         self.inner.lock().unwrap().fail_next_launch = Some(msg.into());
+    }
+
+    pub fn fail_next_launch_no_capacity(&self, msg: impl Into<String>) {
+        self.inner.lock().unwrap().fail_next_launch_no_capacity = Some(msg.into());
     }
 
     pub fn launched_requests(&self) -> Vec<LaunchRequest> {
@@ -156,24 +196,38 @@ impl FakeCapacityProvider {
 }
 
 impl CapacityProvider for FakeCapacityProvider {
-    fn launch(&self, req: LaunchRequest) -> BoxFuture<'_, Result<ManagedInstance>> {
+    fn launch(
+        &self,
+        req: LaunchRequest,
+    ) -> BoxFuture<'_, std::result::Result<ManagedInstance, LaunchError>> {
         Box::pin(async move {
             let mut st = self.inner.lock().unwrap();
+            if let Some(msg) = st.fail_next_launch_no_capacity.take() {
+                return Err(LaunchError::NoCapacity(msg));
+            }
             if let Some(err) = st.fail_next_launch.take() {
-                anyhow::bail!("{err}");
+                return Err(LaunchError::Other(anyhow::anyhow!("{err}")));
             }
             st.next_id += 1;
             let instance_id = format!("i-fake{:08}", st.next_id);
-            let instance_type = if req.target.arch == "aarch64" {
-                "c7g.2xlarge".to_string()
-            } else {
-                "c7i.2xlarge".to_string()
-            };
+            let instance_type = st
+                .instance_type_by_arch
+                .get(&req.target.arch)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if req.target.arch == "aarch64" {
+                        "c7g.2xlarge".to_string()
+                    } else {
+                        "c7i.2xlarge".to_string()
+                    }
+                });
+            let vcpus = instance_type_vcpus(&instance_type).unwrap_or(8);
             let inst = ManagedInstance {
                 instance_id: instance_id.clone(),
                 runner_id: req.runner_id.clone(),
                 target: req.target.clone(),
                 instance_type,
+                vcpus,
                 state: InstanceState::Pending,
                 launched_at_ns: self.clock.now_ns(),
                 server_id: req.server_id.clone(),

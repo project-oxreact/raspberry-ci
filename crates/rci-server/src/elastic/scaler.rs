@@ -9,7 +9,7 @@ use rci_core::pipeline::TargetTuple;
 use rci_core::{generate_ulid_short, new_runner_id};
 
 use crate::elastic::config::{ElasticConfig, is_supported_elastic_target};
-use crate::elastic::provider::{CapacityProvider, Clock, LaunchRequest};
+use crate::elastic::provider::{CapacityProvider, Clock, LaunchError, LaunchRequest};
 use crate::state::{ServerState, mint_enrollment_token};
 
 #[allow(dead_code)]
@@ -19,6 +19,7 @@ pub struct TrackedInstance {
     pub runner_id: String,
     pub target: TargetTuple,
     pub instance_type: String,
+    pub vcpus: u32,
     pub launched_at_ns: u64,
     pub first_seen_online_ns: Option<u64>,
     pub idle_since_ns: Option<u64>,
@@ -35,6 +36,7 @@ pub struct ReconcileReport {
 pub struct TickReport {
     pub launched: Vec<String>,
     pub terminated: Vec<String>,
+    pub no_capacity: Vec<String>,
     pub launch_errors: Vec<String>,
 }
 
@@ -85,6 +87,7 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
         managed.sort_by_key(|m| m.launched_at_ns);
 
         let mut live_runner_ids = HashSet::new();
+        let mut adopted_vcpus: u32 = 0;
 
         for inst in managed {
             if !inst.state.is_live() {
@@ -101,6 +104,8 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
                 Some("startup reconcile: never enrolled within launch timeout")
             } else if self.instances.len() >= self.config.max_instances {
                 Some("startup reconcile: exceeds configured max_instances cap")
+            } else if adopted_vcpus.saturating_add(inst.vcpus) > self.config.max_vcpus {
+                Some("startup reconcile: exceeds configured max_vcpus budget")
             } else {
                 None
             };
@@ -145,6 +150,7 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
             };
 
             live_runner_ids.insert(inst.runner_id.clone());
+            adopted_vcpus = adopted_vcpus.saturating_add(inst.vcpus);
             self.instances.insert(
                 inst.instance_id.clone(),
                 TrackedInstance {
@@ -152,6 +158,7 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
                     runner_id: inst.runner_id.clone(),
                     target: inst.target.clone(),
                     instance_type: inst.instance_type.clone(),
+                    vcpus: inst.vcpus,
                     launched_at_ns: inst.launched_at_ns,
                     first_seen_online_ns,
                     idle_since_ns,
@@ -401,7 +408,9 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
         }
         eligible_targets.sort_by_key(|(t, _, first_seen)| (*first_seen, t.display_key()));
 
-        // 3. Scale up while strictly honoring global max_instances cap and in-flight launches
+        // 3. Scale up while strictly honoring global max_instances cap, max_vcpus budget, and in-flight launches
+        let mut used_vcpus: u32 = self.instances.values().map(|i| i.vcpus).sum();
+
         for (target, demand_count, _) in eligible_targets {
             let launching_for_target = self
                 .instances
@@ -415,11 +424,21 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
             }
 
             let remaining_cap = self.config.max_instances.saturating_sub(self.instances.len());
-            let to_launch = needed.min(remaining_cap);
-            if to_launch == 0 {
+            if remaining_cap == 0 {
                 break;
             }
+            let est_vcpus = self.config.max_vcpus_for_target(&target);
+            let remaining_vcpu_slots = if est_vcpus == 0 {
+                remaining_cap
+            } else {
+                (self.config.max_vcpus.saturating_sub(used_vcpus) / est_vcpus) as usize
+            };
+            let to_launch = needed.min(remaining_cap).min(remaining_vcpu_slots);
+            if to_launch == 0 {
+                continue;
+            }
 
+            let mut hit_no_capacity = false;
             for _ in 0..to_launch {
                 let short = generate_ulid_short().to_ascii_lowercase();
                 let suffix = format!("ec2_{}", &short[..8.min(short.len())]);
@@ -446,6 +465,7 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
 
                 match self.provider.launch(req).await {
                     Ok(inst) => {
+                        used_vcpus = used_vcpus.saturating_add(inst.vcpus);
                         self.instances.insert(
                             inst.instance_id.clone(),
                             TrackedInstance {
@@ -453,6 +473,7 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
                                 runner_id: inst.runner_id.clone(),
                                 target: inst.target.clone(),
                                 instance_type: inst.instance_type.clone(),
+                                vcpus: inst.vcpus,
                                 launched_at_ns: inst.launched_at_ns,
                                 first_seen_online_ns: None,
                                 idle_since_ns: None,
@@ -467,11 +488,32 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
                                 "runner_id": inst.runner_id,
                                 "target": inst.target.display_key(),
                                 "instance_type": inst.instance_type,
+                                "vcpus": inst.vcpus,
                             }),
                         );
                         report.launched.push(inst.instance_id);
                     }
-                    Err(e) => {
+                    Err(LaunchError::NoCapacity(msg)) => {
+                        tracing::warn!(
+                            target = %target.display_key(),
+                            reason = %msg,
+                            "elastic launch skipped: no Spot capacity or vCPU quota available"
+                        );
+                        self.audit_elastic(
+                            state,
+                            "ElasticNoCapacity",
+                            now,
+                            serde_json::json!({
+                                "runner_id": runner_id,
+                                "target": target.display_key(),
+                                "reason": msg,
+                            }),
+                        );
+                        report.no_capacity.push(msg);
+                        hit_no_capacity = true;
+                        break;
+                    }
+                    Err(LaunchError::Other(e)) => {
                         let msg = e.to_string();
                         self.audit_elastic(
                             state,
@@ -487,6 +529,9 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
                         break;
                     }
                 }
+            }
+            if hit_no_capacity {
+                break;
             }
         }
 
@@ -578,6 +623,7 @@ mod tests {
             server_id: "rci-test".to_string(),
             server_url: "http://rci-server.example.ts.net:8443".to_string(),
             max_instances: 2,
+            max_vcpus: 32,
             scale_up_grace_secs: 120,
             idle_timeout_secs: 600,
             max_lifetime_secs: 6 * 3600,
@@ -801,6 +847,7 @@ mod tests {
                 arch: "x86_64".to_string(),
             },
             instance_type: "c7i.2xlarge".to_string(),
+            vcpus: 8,
             state: InstanceState::Pending,
             launched_at_ns: clock.now_ns(),
             server_id: "rci-test".to_string(),
@@ -813,6 +860,7 @@ mod tests {
                 arch: "aarch64".to_string(),
             },
             instance_type: "c7g.2xlarge".to_string(),
+            vcpus: 8,
             state: InstanceState::Running,
             launched_at_ns: clock.now_ns(),
             server_id: "rci-test".to_string(),
@@ -863,6 +911,7 @@ mod tests {
                 arch: "x86_64".to_string(),
             },
             instance_type: "c7i.2xlarge".to_string(),
+            vcpus: 8,
             state: InstanceState::Running,
             launched_at_ns: clock.now_ns() - 60 * SEC,
             server_id: "rci-test".to_string(),
@@ -876,6 +925,7 @@ mod tests {
                 arch: "x86_64".to_string(),
             },
             instance_type: "c7i.2xlarge".to_string(),
+            vcpus: 8,
             state: InstanceState::Running,
             launched_at_ns: clock.now_ns() - (7 * 3600 * SEC),
             server_id: "rci-test".to_string(),
@@ -889,6 +939,7 @@ mod tests {
                 arch: "x86_64".to_string(),
             },
             instance_type: "c7i.2xlarge".to_string(),
+            vcpus: 8,
             state: InstanceState::Running,
             launched_at_ns: clock.now_ns() - (10 * 3600 * SEC),
             server_id: "rci-other".to_string(),
@@ -914,5 +965,71 @@ mod tests {
         );
         assert!(provider.terminated_ids().contains(&"i-expired".to_string()));
         assert!(!provider.terminated_ids().contains(&"i-other-server".to_string()));
+    }
+
+    #[tokio::test]
+    async fn vcpu_budget_caps_launches_and_quota_error_is_no_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let clock = Arc::new(FakeClock::new(50_000 * SEC));
+        let provider = FakeCapacityProvider::new(clock.clone());
+        provider.set_instance_type("x86_64", "c7i.4xlarge");
+        provider.set_instance_type("aarch64", "c7g.4xlarge");
+
+        let mut cfg = test_config();
+        cfg.max_instances = 3;
+        cfg.max_vcpus = 32; // Spot vCPU quota: allows at most two 16-vCPU 4xlarge instances
+        cfg.aws
+            .targets
+            .get_mut("linux/x86_64")
+            .unwrap()
+            .instance_types = vec!["c7i.4xlarge".to_string(), "c7a.4xlarge".to_string()];
+        cfg.aws
+            .targets
+            .get_mut("linux/aarch64")
+            .unwrap()
+            .instance_types = vec!["c7g.4xlarge".to_string(), "c8g.4xlarge".to_string()];
+
+        let mut scaler = ElasticScaler::new(cfg, provider.clone(), clock.clone());
+
+        let toml = r#"
+            [pipeline]
+            name = "vcpu-budget"
+            schema_version = 1
+
+            [step.x64-1]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "build"]
+
+            [step.x64-2]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "test"]
+
+            [step.arm-1]
+            target = { os = "linux", arch = "aarch64" }
+            exec = ["cargo", "build"]
+        "#;
+        state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        // First tick records demand; advance past grace period
+        scaler.tick(&state).await.unwrap();
+        clock.advance_secs(120);
+
+        // Simulate Spot quota error on first attempt -> treated as no_capacity, no crash
+        provider.fail_next_launch_no_capacity("MaxSpotInstanceCountExceeded: vCPU limit 32");
+        let quota_tick = scaler.tick(&state).await.unwrap();
+        assert!(quota_tick.launched.is_empty());
+        assert!(quota_tick.launch_errors.is_empty());
+        assert_eq!(quota_tick.no_capacity.len(), 1);
+
+        // Next tick succeeds, but 32-vCPU budget allows only 2x 16-vCPU instances even though max_instances=3
+        clock.advance_secs(15);
+        let ok_tick = scaler.tick(&state).await.unwrap();
+        assert_eq!(ok_tick.launched.len(), 2);
+        assert!(ok_tick.launch_errors.is_empty());
+        let total_vcpus: u32 = scaler.tracked_instances().values().map(|i| i.vcpus).sum();
+        assert_eq!(total_vcpus, 32);
     }
 }

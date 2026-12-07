@@ -49,10 +49,15 @@ where
             ticker.tick().await;
             match scaler.tick(&state).await {
                 Ok(rep) => {
-                    if !rep.launched.is_empty() || !rep.terminated.is_empty() || !rep.launch_errors.is_empty() {
+                    if !rep.launched.is_empty()
+                        || !rep.terminated.is_empty()
+                        || !rep.no_capacity.is_empty()
+                        || !rep.launch_errors.is_empty()
+                    {
                         tracing::info!(
                             launched = ?rep.launched,
                             terminated = ?rep.terminated,
+                            no_capacity = ?rep.no_capacity,
                             launch_errors = ?rep.launch_errors,
                             "elastic scaler tick"
                         );

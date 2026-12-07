@@ -1,5 +1,6 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use aws_config::BehaviorVersion;
+use aws_sdk_ec2::error::ProvideErrorMetadata;
 use aws_sdk_ec2::types::{
     DefaultTargetCapacityType, Filter, FleetLaunchTemplateConfigRequest,
     FleetLaunchTemplateOverridesRequest, FleetLaunchTemplateSpecificationRequest, FleetType,
@@ -10,10 +11,36 @@ use aws_sdk_ssm::types::ParameterType;
 use rci_core::now_ns;
 use rci_core::pipeline::TargetTuple;
 
-use crate::elastic::config::AwsElasticConfig;
+use crate::elastic::config::{AwsElasticConfig, instance_type_vcpus};
 use crate::elastic::provider::{
-    BoxFuture, CapacityProvider, InstanceState, LaunchRequest, ManagedInstance,
+    BoxFuture, CapacityProvider, InstanceState, LaunchError, LaunchRequest, ManagedInstance,
 };
+
+fn is_spot_capacity_or_quota_error(code: Option<&str>, message: &str) -> bool {
+    const CODES: &[&str] = &[
+        "MaxSpotInstanceCountExceeded",
+        "MaxSpotFleetRequestCountExceeded",
+        "VcpuLimitExceeded",
+        "InstanceLimitExceeded",
+        "InsufficientInstanceCapacity",
+        "InsufficientCapacity",
+        "UnfulfillableCapacity",
+        "SpotMaxPriceTooLow",
+    ];
+    if let Some(c) = code
+        && CODES.iter().any(|k| c.eq_ignore_ascii_case(k))
+    {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("vcpu limit")
+        || lower.contains("vcpu quota")
+        || lower.contains("maxspotinstancecountexceeded")
+        || lower.contains("vcpulimitexceeded")
+        || lower.contains("insufficientinstancecapacity")
+        || lower.contains("unfulfillablecapacity")
+        || lower.contains("insufficient capacity")
+}
 
 pub struct AwsEc2Provider {
     ec2: aws_sdk_ec2::Client,
@@ -42,11 +69,16 @@ impl AwsEc2Provider {
 }
 
 impl CapacityProvider for AwsEc2Provider {
-    fn launch(&self, req: LaunchRequest) -> BoxFuture<'_, Result<ManagedInstance>> {
+    fn launch(
+        &self,
+        req: LaunchRequest,
+    ) -> BoxFuture<'_, std::result::Result<ManagedInstance, LaunchError>> {
         Box::pin(async move {
             let target_key = req.target.display_key();
             let target_cfg = self.config.targets.get(&target_key).ok_or_else(|| {
-                anyhow::anyhow!("no AWS target config found for `{target_key}`")
+                LaunchError::Other(anyhow::anyhow!(
+                    "no AWS target config found for `{target_key}`"
+                ))
             })?;
 
             // 1. Store one-time enrollment token in SSM Parameter Store (SecureString)
@@ -60,7 +92,8 @@ impl CapacityProvider for AwsEc2Provider {
                 .description("Ephemeral one-time Raspberry CI runner enrollment token")
                 .send()
                 .await
-                .with_context(|| format!("failed to write SSM token parameter `{param_name}`"))?;
+                .with_context(|| format!("failed to write SSM token parameter `{param_name}`"))
+                .map_err(LaunchError::Other)?;
 
             // 2. Build CreateFleet (instant) request with Spot price-capacity-optimized
             let lt_spec = FleetLaunchTemplateSpecificationRequest::builder()
@@ -125,36 +158,45 @@ impl CapacityProvider for AwsEc2Provider {
                 Ok(out) => out,
                 Err(e) => {
                     let _ = self.ssm.delete_parameter().name(&param_name).send().await;
-                    return Err(e).context("EC2 CreateFleet request failed");
+                    let code = e.code();
+                    let msg = e.message().unwrap_or_default().to_string();
+                    if is_spot_capacity_or_quota_error(code, &msg) {
+                        return Err(LaunchError::NoCapacity(format!(
+                            "{}: {msg}",
+                            code.unwrap_or("SpotQuotaOrCapacity")
+                        )));
+                    }
+                    return Err(LaunchError::Other(
+                        anyhow::Error::new(e).context("EC2 CreateFleet request failed"),
+                    ));
                 }
             };
 
-            let launched = fleet_out
-                .instances()
-                .iter()
-                .find_map(|fi| {
-                    let id = fi.instance_ids().first()?.to_string();
-                    let itype = fi
-                        .instance_type()
-                        .map(|t| t.as_str().to_string())
-                        .unwrap_or_else(|| "unknown".to_string());
-                    Some((id, itype))
-                });
+            let launched = fleet_out.instances().iter().find_map(|fi| {
+                let id = fi.instance_ids().first()?.to_string();
+                let itype = fi
+                    .instance_type()
+                    .map(|t| t.as_str().to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                Some((id, itype))
+            });
 
             let Some((instance_id, instance_type)) = launched else {
                 let _ = self.ssm.delete_parameter().name(&param_name).send().await;
+                let mut all_capacity_or_quota = !fleet_out.errors().is_empty();
                 let err_details: Vec<String> = fleet_out
                     .errors()
                     .iter()
                     .map(|e| {
-                        format!(
-                            "{}: {}",
-                            e.error_code().unwrap_or("unknown"),
-                            e.error_message().unwrap_or("no message")
-                        )
+                        let code = e.error_code();
+                        let msg = e.error_message().unwrap_or("no message");
+                        if !is_spot_capacity_or_quota_error(code, msg) {
+                            all_capacity_or_quota = false;
+                        }
+                        format!("{}: {msg}", code.unwrap_or("unknown"))
                     })
                     .collect();
-                bail!(
+                let summary = format!(
                     "EC2 CreateFleet returned 0 Spot instances for `{target_key}` ({})",
                     if err_details.is_empty() {
                         "no error details".to_string()
@@ -162,13 +204,19 @@ impl CapacityProvider for AwsEc2Provider {
                         err_details.join("; ")
                     }
                 );
+                if all_capacity_or_quota || fleet_out.errors().is_empty() {
+                    return Err(LaunchError::NoCapacity(summary));
+                }
+                return Err(LaunchError::Other(anyhow::anyhow!("{summary}")));
             };
 
+            let vcpus = instance_type_vcpus(&instance_type).unwrap_or(16);
             Ok(ManagedInstance {
                 instance_id,
                 runner_id: req.runner_id,
                 target: req.target,
                 instance_type,
+                vcpus,
                 state: InstanceState::Pending,
                 launched_at_ns: now_ns(),
                 server_id: req.server_id,
@@ -265,11 +313,13 @@ impl CapacityProvider for AwsEc2Provider {
                             .and_then(|dt| u64::try_from(dt.as_nanos()).ok())
                             .unwrap_or_else(now_ns);
 
+                        let vcpus = instance_type_vcpus(&instance_type).unwrap_or(16);
                         out.push(ManagedInstance {
                             instance_id: instance_id.to_string(),
                             runner_id,
                             target,
                             instance_type,
+                            vcpus,
                             state,
                             launched_at_ns,
                             server_id: sid.clone(),

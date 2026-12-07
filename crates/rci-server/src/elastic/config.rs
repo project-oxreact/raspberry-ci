@@ -6,6 +6,7 @@ use rci_core::pipeline::TargetTuple;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_INSTANCES: usize = 2;
+pub const DEFAULT_MAX_VCPUS: u32 = 32;
 pub const DEFAULT_SCALE_UP_GRACE_SECS: u64 = 120;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 6 * 3600;
@@ -32,6 +33,11 @@ pub struct ElasticConfig {
     /// Hard cap on simultaneously running/launching elastic instances across all targets.
     #[serde(default = "default_max_instances")]
     pub max_instances: usize,
+
+    /// Hard cap on simultaneously running/launching Spot vCPUs across all targets
+    /// (default 32, matching the eu-north-1 Standard Spot vCPU quota L-34B43A08).
+    #[serde(default = "default_max_vcpus")]
+    pub max_vcpus: u32,
 
     /// How long ready steps must wait without an eligible runner before scaling up.
     #[serde(default = "default_scale_up_grace_secs")]
@@ -92,6 +98,7 @@ impl Default for ElasticConfig {
             server_id: default_server_id(),
             server_url: String::new(),
             max_instances: default_max_instances(),
+            max_vcpus: default_max_vcpus(),
             scale_up_grace_secs: default_scale_up_grace_secs(),
             idle_timeout_secs: default_idle_timeout_secs(),
             max_lifetime_secs: default_max_lifetime_secs(),
@@ -119,6 +126,10 @@ fn default_server_id() -> String {
 
 fn default_max_instances() -> usize {
     DEFAULT_MAX_INSTANCES
+}
+
+fn default_max_vcpus() -> u32 {
+    DEFAULT_MAX_VCPUS
 }
 
 fn default_scale_up_grace_secs() -> u64 {
@@ -169,6 +180,23 @@ pub fn is_burstable_t_family(instance_type: &str) -> bool {
         || lower.starts_with("t4g.")
 }
 
+/// Returns the vCPU count for standard EC2 instance size suffixes (e.g. `c7i.4xlarge` -> 16).
+pub fn instance_type_vcpus(instance_type: &str) -> Option<u32> {
+    let (_, size) = instance_type.trim().split_once('.')?;
+    let size = size.to_ascii_lowercase();
+    match size.as_str() {
+        "nano" | "micro" | "small" => Some(2),
+        "medium" => Some(1),
+        "large" => Some(2),
+        "xlarge" => Some(4),
+        s if s.ends_with("xlarge") => {
+            let mult: u32 = s.strip_suffix("xlarge")?.parse().ok()?;
+            mult.checked_mul(4)
+        }
+        _ => None,
+    }
+}
+
 impl ElasticConfig {
     pub fn load_from_file(path: &Path) -> Result<Self> {
         let raw = std::fs::read_to_string(path)
@@ -188,6 +216,9 @@ impl ElasticConfig {
         }
         if self.max_instances == 0 {
             bail!("elastic.max_instances must be at least 1 when enabled");
+        }
+        if self.max_vcpus == 0 {
+            bail!("elastic.max_vcpus must be at least 1 when enabled");
         }
         if self.aws.region.trim().is_empty() {
             bail!("elastic.aws.region must not be empty");
@@ -220,6 +251,14 @@ impl ElasticConfig {
                         "burstable instance type `{itype}` is forbidden for elastic runners; use compute-optimized families (c7i/c7a/c5/c5a/c8g/c7g/c6g)"
                     );
                 }
+                if let Some(vcpus) = instance_type_vcpus(itype)
+                    && vcpus > self.max_vcpus
+                {
+                    bail!(
+                        "instance type `{itype}` ({vcpus} vCPU) exceeds configured elastic.max_vcpus ({})",
+                        self.max_vcpus
+                    );
+                }
             }
         }
         Ok(())
@@ -237,5 +276,20 @@ impl ElasticConfig {
                 })
             })
             .collect()
+    }
+
+    /// Conservative vCPU reservation for launching an instance of `target`
+    /// (maximum vCPU size across its configured instance type pool).
+    pub fn max_vcpus_for_target(&self, target: &TargetTuple) -> u32 {
+        self.aws
+            .targets
+            .get(&target.display_key())
+            .and_then(|t| {
+                t.instance_types
+                    .iter()
+                    .filter_map(|it| instance_type_vcpus(it))
+                    .max()
+            })
+            .unwrap_or(16)
     }
 }
