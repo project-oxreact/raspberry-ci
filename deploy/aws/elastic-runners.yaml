@@ -83,6 +83,25 @@ Parameters:
     MaxValue: 7200
     Description: On-instance poweroff timeout when rci-server is unreachable (default 15m).
 
+  CertificateBundle:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional PEM-encoded root CA certificate for IAM Roles Anywhere (self-managed CA,
+      no AWS Private CA). Leave empty to skip creating the TrustAnchor, ControlPlaneRole,
+      and Profile resources.
+
+  ControlPlaneCertCN:
+    Type: String
+    Default: "rci-control-plane"
+    AllowedPattern: "^[a-zA-Z0-9._-]{1,64}$"
+    Description: >-
+      Expected X.509 Subject Common Name (CN) on the leaf certificate allowed to assume
+      ControlPlaneRole via IAM Roles Anywhere.
+
+Conditions:
+  EnableRolesAnywhere: !Not [!Equals [!Ref CertificateBundle, ""]]
+
 Resources:
   TailscaleAuthKeySecret:
     Type: AWS::SecretsManager::Secret
@@ -692,6 +711,84 @@ Resources:
               - ssm:DeleteParameter
             Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/rci/enroll/${ServerId}/*"
 
+  ControlPlaneTrustAnchor:
+    Type: AWS::RolesAnywhere::TrustAnchor
+    Condition: EnableRolesAnywhere
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Establishes trust in the operator's self-managed X.509 CA for IAM Roles Anywhere without AWS Private CA.
+        must: >-
+          Use CERTIFICATE_BUNDLE with the PEM supplied in CertificateBundle and stay optional via EnableRolesAnywhere.
+    Properties:
+      Name: !Sub "${AWS::StackName}-trust-anchor"
+      Enabled: true
+      Source:
+        SourceType: CERTIFICATE_BUNDLE
+        SourceData:
+          X509CertificateData: !Ref CertificateBundle
+      Tags:
+        - Key: rci:managed
+          Value: "true"
+        - Key: rci:server
+          Value: !Ref ServerId
+
+  ControlPlaneRole:
+    Type: AWS::IAM::Role
+    Condition: EnableRolesAnywhere
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: IAM role assumed by the out-of-AWS rci-server control plane via IAM Roles Anywhere.
+        must: >-
+          Trust rolesanywhere.amazonaws.com conditioned on ControlPlaneTrustAnchor ARN, this project's
+          AccountId, and the leaf certificate's Subject CN (ControlPlaneCertCN), with only ControlPlanePolicy attached.
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-control-plane-role"
+      Description: Least-privilege IAM Roles Anywhere role for the Raspberry CI control plane
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowRolesAnywhereFromPinnedTrustAnchorAndSubjectCN
+            Effect: Allow
+            Principal:
+              Service: rolesanywhere.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+              - sts:SetSourceIdentity
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt ControlPlaneTrustAnchor.TrustAnchorArn
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:PrincipalTag/x509Subject/CN: !Ref ControlPlaneCertCN
+      ManagedPolicyArns:
+        - !Ref ControlPlanePolicy
+      Tags:
+        - Key: rci:managed
+          Value: "true"
+        - Key: rci:server
+          Value: !Ref ServerId
+
+  ControlPlaneProfile:
+    Type: AWS::RolesAnywhere::Profile
+    Condition: EnableRolesAnywhere
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: IAM Roles Anywhere profile granting 1-hour STS sessions for ControlPlaneRole.
+        must: Bind only ControlPlaneRole with a 3600-second (1h) session duration.
+    Properties:
+      Name: !Sub "${AWS::StackName}-control-plane-profile"
+      Enabled: true
+      DurationSeconds: 3600
+      RoleArns:
+        - !GetAtt ControlPlaneRole.Arn
+      Tags:
+        - Key: rci:managed
+          Value: "true"
+        - Key: rci:server
+          Value: !Ref ServerId
+
 Outputs:
   LaunchTemplateX8664Id:
     Description: Launch template ID for linux/x86_64 Spot runners
@@ -716,3 +813,18 @@ Outputs:
   ControlPlanePolicyArn:
     Description: Least-privilege IAM ManagedPolicy ARN to attach to the rci-server principal
     Value: !Ref ControlPlanePolicy
+
+  ControlPlaneTrustAnchorArn:
+    Condition: EnableRolesAnywhere
+    Description: IAM Roles Anywhere TrustAnchor ARN for the self-managed control-plane CA
+    Value: !GetAtt ControlPlaneTrustAnchor.TrustAnchorArn
+
+  ControlPlaneProfileArn:
+    Condition: EnableRolesAnywhere
+    Description: IAM Roles Anywhere Profile ARN (1h session) for rci-server
+    Value: !GetAtt ControlPlaneProfile.ProfileArn
+
+  ControlPlaneRoleArn:
+    Condition: EnableRolesAnywhere
+    Description: IAM Role ARN assumed by rci-server via IAM Roles Anywhere
+    Value: !GetAtt ControlPlaneRole.Arn
