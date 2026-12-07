@@ -16,7 +16,10 @@ use rci_core::storage::SqliteStore;
 use rci_core::vault::{MasterKey, VaultCrypto};
 use rci_core::{new_run_id, now_ns};
 use rci_proto::ca::InternalCa;
-use rci_proto::{DispatchedStepAssignment, RunnerStepEventReport, StopStepCommand};
+use rci_proto::{
+    DispatchedStepAssignment, InterruptKind, RunnerInterruptNotice, RunnerInterruptResponse,
+    RunnerStepEventReport, StopStepCommand,
+};
 use tokio::sync::broadcast;
 
 pub struct ActiveRun {
@@ -261,6 +264,7 @@ impl ServerState {
             NodeEvent::Succeeded { .. } | NodeEvent::Failed { .. } => "StepFinished",
             NodeEvent::Cancelled { .. } => "StepCancelled",
             NodeEvent::RunnerLost { .. } => "RunnerLost",
+            NodeEvent::Preempted { .. } => "StepPreempted",
             NodeEvent::Dispatched { .. } => "StepDispatched",
         };
 
@@ -729,6 +733,168 @@ impl ServerState {
         Ok(marked_offline)
     }
 
+    /// Handles an EC2 Spot interruption notice or rebalance recommendation reported by a runner.
+    ///
+    /// - Rebalance recommendation: cordons the runner immediately so no new steps land on it while
+    ///   allowing its in-flight step to finish if possible.
+    /// - Spot interruption notice (~2 min warning): cordons the runner, cancels local execution,
+    ///   and immediately re-queues all in-flight/dispatched steps elsewhere without burning retries.
+    pub fn handle_runner_interrupt(
+        &self,
+        notice: RunnerInterruptNotice,
+    ) -> Result<RunnerInterruptResponse> {
+        let now = now_ns();
+        let mut runners = self.store.list_runners()?;
+        let mut cordoned = false;
+
+        if let Some(runner) = runners
+            .iter_mut()
+            .find(|r| r.runner_id == notice.runner_id)
+        {
+            runner.status = RunnerStatus::Cordoned;
+            self.store.upsert_runner(runner)?;
+            cordoned = true;
+            self.store.append_audit_event(
+                &self.signer,
+                "_system",
+                None,
+                "FleetRunnerStatusChanged",
+                now,
+                Actor {
+                    kind: ActorKind::Runner,
+                    id: notice.runner_id.clone(),
+                    cert_fingerprint: Some(notice.cert_fingerprint.clone()),
+                },
+                serde_json::json!({
+                    "runner_id": notice.runner_id,
+                    "status": RunnerStatus::Cordoned,
+                    "reason": notice.reason,
+                    "interrupt_kind": notice.kind,
+                }),
+            )?;
+        }
+
+        let event_type = match notice.kind {
+            InterruptKind::SpotInterruption => "RunnerSpotInterrupted",
+            InterruptKind::RebalanceRecommendation => "RunnerRebalanceRecommended",
+        };
+        self.store.append_audit_event(
+            &self.signer,
+            "_system",
+            None,
+            event_type,
+            now,
+            Actor {
+                kind: ActorKind::Runner,
+                id: notice.runner_id.clone(),
+                cert_fingerprint: Some(notice.cert_fingerprint.clone()),
+            },
+            serde_json::json!({
+                "runner_id": notice.runner_id,
+                "action": notice.action,
+                "notice_time": notice.notice_time,
+                "reason": notice.reason,
+            }),
+        )?;
+
+        let mut requeued_steps = Vec::new();
+        if notice.kind == InterruptKind::SpotInterruption {
+            {
+                let mut broker = self.broker.lock().unwrap();
+                broker.pending_dispatches.remove(&notice.runner_id);
+            }
+
+            let mut active_runs = self.active_runs.lock().unwrap();
+            for (run_id, active) in active_runs.iter_mut() {
+                if active.graph.is_finished() {
+                    continue;
+                }
+                let affected: Vec<String> = active
+                    .graph
+                    .nodes
+                    .values()
+                    .filter(|n| {
+                        n.assigned_runner.as_deref() == Some(notice.runner_id.as_str())
+                            && matches!(
+                                n.state,
+                                NodeState::Dispatched
+                                    | NodeState::Running
+                                    | NodeState::Ready
+                                    | NodeState::Stopping
+                            )
+                    })
+                    .map(|n| n.id.clone())
+                    .collect();
+
+                if affected.is_empty() {
+                    continue;
+                }
+
+                for step_id in affected {
+                    self.store.append_audit_event(
+                        &self.signer,
+                        run_id,
+                        Some(step_id.clone()),
+                        "StepPreempted",
+                        now,
+                        Actor {
+                            kind: ActorKind::Runner,
+                            id: notice.runner_id.clone(),
+                            cert_fingerprint: Some(notice.cert_fingerprint.clone()),
+                        },
+                        serde_json::json!({
+                            "runner_id": notice.runner_id,
+                            "reason": notice.reason,
+                            "action": notice.action,
+                            "notice_time": notice.notice_time,
+                        }),
+                    )?;
+
+                    let out = active.graph.on_node_event(
+                        &step_id,
+                        NodeEvent::Preempted {
+                            reason: notice.reason.clone(),
+                        },
+                        &mut runners,
+                        now,
+                    )?;
+                    self.record_decisions(run_id, out.decisions)?;
+                    self.enqueue_actions(&active.graph, &active.pipeline_env, out.actions)?;
+
+                    {
+                        let mut broker = self.broker.lock().unwrap();
+                        broker
+                            .pending_stops
+                            .entry(notice.runner_id.clone())
+                            .or_default()
+                            .push_back(StopStepCommand {
+                                run_id: run_id.clone(),
+                                step_id: step_id.clone(),
+                                reason: notice.reason.clone(),
+                                graceful: true,
+                            });
+                    }
+
+                    requeued_steps.push((run_id.clone(), step_id));
+                }
+
+                let snap = active.graph.snapshot();
+                let finished_at = if snap.is_finished { Some(now) } else { None };
+                self.store.update_run_snapshot(run_id, &snap, finished_at)?;
+                let _ = self.frontier_tx.send(snap);
+            }
+
+            for r in &runners {
+                let _ = self.store.upsert_runner(r);
+            }
+        }
+
+        Ok(RunnerInterruptResponse {
+            cordoned,
+            requeued_steps,
+        })
+    }
+
     /// Removes a terminated/offline ephemeral runner from the fleet table while preserving audit history.
     pub fn remove_runner_audited(
         &self,
@@ -1021,5 +1187,94 @@ mod tests {
             })
             .unwrap();
         assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn spot_interrupt_requeues_inflight_step_and_rebalance_only_cordons() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let now = now_ns();
+
+        let mut spot_a = test_runner("rn_linux_x86_64_ec2_spot1", "linux", "x86_64", now);
+        spot_a.labels.insert("elastic".to_string(), "true".to_string());
+        state.store.upsert_runner(&spot_a).unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "spot-preempt"
+            schema_version = 1
+
+            [step.compile]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "build"]
+            retries = 0
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        // Step starts on spot1
+        state
+            .handle_runner_event(RunnerStepEventReport {
+                runner_id: "rn_linux_x86_64_ec2_spot1".to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                run_id: run_id.clone(),
+                step_id: "compile".to_string(),
+                attempt: 1,
+                event: NodeEvent::Started,
+                manifest: None,
+                gpu_binding: None,
+                emitted_subgraph_toml: None,
+                signature: String::new(),
+            })
+            .unwrap();
+
+        // 1. Rebalance recommendation cordons spot1 but leaves in-flight step running
+        let reb = state
+            .handle_runner_interrupt(RunnerInterruptNotice {
+                runner_id: "rn_linux_x86_64_ec2_spot1".to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                kind: InterruptKind::RebalanceRecommendation,
+                action: None,
+                notice_time: Some("2026-12-07T20:00:00Z".to_string()),
+                reason: "EC2 Spot rebalance recommendation".to_string(),
+            })
+            .unwrap();
+        assert!(reb.cordoned);
+        assert!(reb.requeued_steps.is_empty());
+        assert_eq!(
+            state.store.get_run_snapshot(&run_id).unwrap().nodes["compile"].state,
+            NodeState::Running
+        );
+
+        // Bring another online runner up before actual Spot termination notice
+        let on_prem = test_runner("rn_linux_x86_64_onprem", "linux", "x86_64", now);
+        state.store.upsert_runner(&on_prem).unwrap();
+
+        // 2. Actual Spot interruption notice re-queues `compile` onto on-prem even with retries = 0
+        let intr = state
+            .handle_runner_interrupt(RunnerInterruptNotice {
+                runner_id: "rn_linux_x86_64_ec2_spot1".to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                kind: InterruptKind::SpotInterruption,
+                action: Some("terminate".to_string()),
+                notice_time: Some("2026-12-07T20:02:00Z".to_string()),
+                reason: "EC2 Spot interruption notice (terminate)".to_string(),
+            })
+            .unwrap();
+        assert!(intr.cordoned);
+        assert_eq!(
+            intr.requeued_steps,
+            vec![(run_id.clone(), "compile".to_string())]
+        );
+
+        let snap = state.store.get_run_snapshot(&run_id).unwrap();
+        assert_eq!(snap.nodes["compile"].state, NodeState::Dispatched);
+        assert_eq!(
+            snap.nodes["compile"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_onprem")
+        );
+        assert_eq!(snap.nodes["compile"].infra_requeues, 1);
+        assert_eq!(snap.nodes["compile"].attempt, 2);
     }
 }

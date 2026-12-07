@@ -148,3 +148,28 @@ pub struct RunnerLogBatch {
     pub step_id: String,
     pub frames: Vec<LogFrame>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptKind {
+    SpotInterruption,
+    RebalanceRecommendation,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerInterruptNotice {
+    pub runner_id: String,
+    pub cert_fingerprint: String,
+    pub kind: InterruptKind,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub notice_time: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerInterruptResponse {
+    pub cordoned: bool,
+    pub requeued_steps: Vec<(String, String)>,
+}

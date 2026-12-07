@@ -79,6 +79,9 @@ pub enum NodeEvent {
     RunnerLost {
         reason: String,
     },
+    Preempted {
+        reason: String,
+    },
     Ready,
     MilestoneReached {
         name: String,
@@ -574,8 +577,12 @@ impl RunGraph {
             return Err(RciError::UnknownStep(node_id.to_string()));
         }
 
-        // 1. Update node state and release held leases on terminal or runner loss
-        let should_release_leases = event.is_terminal() || matches!(event, NodeEvent::RunnerLost { .. });
+        // 1. Update node state and release held leases on terminal, runner loss, or Spot preemption
+        let should_release_leases = event.is_terminal()
+            || matches!(
+                event,
+                NodeEvent::RunnerLost { .. } | NodeEvent::Preempted { .. }
+            );
         if should_release_leases {
             self.release_resource_leases(node_id, runners, now_ns, &mut decisions);
         }
@@ -640,6 +647,36 @@ impl RunGraph {
                         timestamp_ns: now_ns,
                         state: NodeState::Failed,
                         summary: format!("Failed after runner lost: {reason}"),
+                        detail: None,
+                    });
+                    became_terminal = true;
+                }
+            }
+            NodeEvent::Preempted { reason } => {
+                const MAX_PREEMPTIONS: u32 = 3;
+                let can_requeue = {
+                    let node = self.nodes.get(node_id).unwrap();
+                    node.infra_requeues < MAX_PREEMPTIONS
+                };
+                if can_requeue {
+                    self.nodes.get_mut(node_id).unwrap().infra_requeues += 1;
+                    self.admit_to_frontier(
+                        node_id,
+                        now_ns,
+                        &format!("preempted ({reason}); re-queued elsewhere"),
+                        &mut decisions,
+                    );
+                    requeued_for_retry = true;
+                } else {
+                    let node = self.nodes.get_mut(node_id).unwrap();
+                    node.state = NodeState::Failed;
+                    node.finished_ns = Some(now_ns);
+                    node.failure_reason =
+                        Some(format!("exceeded preemption limit ({MAX_PREEMPTIONS}): {reason}"));
+                    node.trace.push(TraceEntry {
+                        timestamp_ns: now_ns,
+                        state: NodeState::Failed,
+                        summary: format!("Failed after repeated preemptions: {reason}"),
                         detail: None,
                     });
                     became_terminal = true;
@@ -778,7 +815,8 @@ impl RunGraph {
                         EdgeKind::Require | EdgeKind::Milestone(_),
                         NodeEvent::Failed { .. }
                         | NodeEvent::Cancelled { .. }
-                        | NodeEvent::RunnerLost { .. },
+                        | NodeEvent::RunnerLost { .. }
+                        | NodeEvent::Preempted { .. },
                     ) => {
                         self.edges[edge_idx].already_relaxed = true;
                         self.prune_subgraph(&target, node_id, now_ns, &mut decisions);
@@ -800,7 +838,10 @@ impl RunGraph {
                             &mut decisions,
                         );
                     }
-                    (EdgeKind::Want, NodeEvent::RunnerLost { reason }) => {
+                    (
+                        EdgeKind::Want,
+                        NodeEvent::RunnerLost { reason } | NodeEvent::Preempted { reason },
+                    ) => {
                         self.relax_edge(
                             edge_idx,
                             Some(DegradedReason {
@@ -827,7 +868,8 @@ impl RunGraph {
                         NodeEvent::Succeeded { .. }
                         | NodeEvent::Failed { .. }
                         | NodeEvent::Cancelled { .. }
-                        | NodeEvent::RunnerLost { .. },
+                        | NodeEvent::RunnerLost { .. }
+                        | NodeEvent::Preempted { .. },
                     ) => {
                         self.relax_edge(edge_idx, None, now_ns, &mut decisions);
                     }

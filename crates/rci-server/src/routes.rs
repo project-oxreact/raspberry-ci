@@ -22,8 +22,8 @@ use rci_proto::webhooks::parse_webhook;
 use rci_proto::{
     CreateRunRequest, CreateRunResponse, EmitSubgraphRequest, FleetActionRequest,
     RotateMasterKeyRequest, RunnerEnrollRequest, RunnerEnrollResponse, RunnerHeartbeatRequest,
-    RunnerLogBatch, RunnerPollResponse, RunnerStepEventReport, ServerInfoResponse,
-    SetSecretRequest,
+    RunnerInterruptNotice, RunnerLogBatch, RunnerPollResponse, RunnerStepEventReport,
+    ServerInfoResponse, SetSecretRequest,
 };
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
@@ -68,6 +68,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/broker/heartbeat", post(broker_heartbeat))
         .route("/v1/broker/events", post(broker_events))
         .route("/v1/broker/logs", post(broker_logs))
+        .route("/v1/broker/interrupt", post(broker_interrupt))
         // Git Forge Webhooks
         .route("/v1/webhooks/{forge}", post(handle_webhook))
         // CAS & Admin Backup
@@ -842,6 +843,16 @@ async fn broker_logs(
         }
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+async fn broker_interrupt(
+    State(state): State<Arc<ServerState>>,
+    Json(notice): Json<RunnerInterruptNotice>,
+) -> Response {
+    match state.handle_runner_interrupt(notice) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 // --- Git Forge Webhooks ---
