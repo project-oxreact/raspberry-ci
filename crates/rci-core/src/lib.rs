@@ -598,4 +598,267 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn two_runners_of_one_target_never_split_affinity_group() {
+        let toml = r#"
+            [pipeline]
+            name = "strange-quark-track"
+            schema_version = 1
+
+            [step.checkout]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["git", "fetch"]
+
+            [step.js-build]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["npm", "run", "build"]
+            [step.js-build.dependencies]
+            requires = ["checkout"]
+
+            [step.lint]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "clippy"]
+            [step.lint.dependencies]
+            requires = ["checkout"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_aff1", &spec, &BTreeMap::new(), 1).unwrap();
+
+        // Two online runners for linux/x86_64, each with max_concurrent_steps = 1
+        let mut r1 = make_runner("rn_linux_x86_64_a", "linux", "x86_64", vec![]);
+        r1.max_concurrent_steps = 1;
+        let mut r2 = make_runner("rn_linux_x86_64_b", "linux", "x86_64", vec![]);
+        r2.max_concurrent_steps = 1;
+        let mut runners = vec![r1, r2];
+
+        // 1. `checkout` lands on runner A and pins affinity group "linux/x86_64" to runner A
+        let out = graph.try_dispatch_frontier(&mut runners, 10);
+        assert_eq!(out.actions.len(), 1);
+        assert_eq!(
+            graph.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_a")
+        );
+
+        // 2. `checkout` succeeds -> both `js-build` and `lint` enter frontier.
+        // Runner A only has 1 slot, runner B is completely idle:
+        // ONE step dispatches to runner A and the OTHER MUST WAIT for runner A (never spill to B!).
+        graph
+            .on_node_event("checkout", NodeEvent::Started, &mut runners, 15)
+            .unwrap();
+        let out = graph
+            .on_node_event(
+                "checkout",
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 10,
+                },
+                &mut runners,
+                20,
+            )
+            .unwrap();
+        assert_eq!(out.actions.len(), 1);
+        let first_after = match &out.actions[0] {
+            SchedulerAction::DispatchStep {
+                step_id, runner_id, ..
+            } => {
+                assert_eq!(runner_id, "rn_linux_x86_64_a");
+                step_id.clone()
+            }
+            other => panic!("unexpected action: {other:?}"),
+        };
+        let second_after = if first_after == "js-build" {
+            "lint"
+        } else {
+            "js-build"
+        };
+        assert_eq!(graph.nodes[second_after].state, NodeState::Frontier);
+        assert!(
+            graph.nodes[second_after]
+                .waiting_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("pinned_runner_busy[rn_linux_x86_64_a]")),
+            "expected pinned_runner_busy, got {:?}",
+            graph.nodes[second_after].waiting_reason
+        );
+
+        // 3. When first step finishes on runner A, second step also dispatches to runner A
+        graph
+            .on_node_event(&first_after, NodeEvent::Started, &mut runners, 25)
+            .unwrap();
+        let out = graph
+            .on_node_event(
+                &first_after,
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 10,
+                },
+                &mut runners,
+                30,
+            )
+            .unwrap();
+        assert!(out.actions.iter().any(|a| matches!(
+            a,
+            SchedulerAction::DispatchStep { step_id, runner_id, .. }
+                if step_id == second_after && runner_id == "rn_linux_x86_64_a"
+        )));
+    }
+
+    #[test]
+    fn loss_of_pinned_runner_restarts_affinity_group_from_roots_elsewhere() {
+        let toml = r#"
+            [pipeline]
+            name = "restart-affinity-group"
+            schema_version = 1
+
+            [step.checkout]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["git", "fetch"]
+            retries = 0
+
+            [step.js-build]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["npm", "run", "build"]
+            retries = 1
+            [step.js-build.dependencies]
+            requires = ["checkout"]
+
+            [step.rust-and-react]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "test"]
+            retries = 0
+            [step.rust-and-react.dependencies]
+            requires = ["js-build"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_aff_loss", &spec, &BTreeMap::new(), 1).unwrap();
+
+        let mut r1 = make_runner("rn_linux_x86_64_a", "linux", "x86_64", vec![]);
+        r1.max_concurrent_steps = 1;
+        let mut r2 = make_runner("rn_linux_x86_64_b", "linux", "x86_64", vec![]);
+        r2.max_concurrent_steps = 1;
+        let mut runners = vec![r1, r2];
+
+        // `checkout` runs and succeeds on runner A; `js-build` starts on runner A
+        graph.try_dispatch_frontier(&mut runners, 10);
+        graph
+            .on_node_event("checkout", NodeEvent::Started, &mut runners, 15)
+            .unwrap();
+        graph
+            .on_node_event(
+                "checkout",
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 10,
+                },
+                &mut runners,
+                20,
+            )
+            .unwrap();
+        graph
+            .on_node_event("js-build", NodeEvent::Started, &mut runners, 25)
+            .unwrap();
+        assert_eq!(graph.nodes["checkout"].state, NodeState::Succeeded);
+        assert_eq!(graph.nodes["js-build"].state, NodeState::Running);
+        assert_eq!(graph.nodes["rust-and-react"].state, NodeState::Pending);
+
+        // Runner A goes offline while `js-build` is running (js-build has retries = 1)
+        runners[0].status = RunnerStatus::Offline;
+        runners[0].active_steps = 0;
+
+        let out = graph.handle_runner_loss(
+            "rn_linux_x86_64_a",
+            false,
+            "heartbeat timeout",
+            &mut runners,
+            100,
+        );
+
+        // Already-finished `checkout` MUST be re-dispatched as root on runner B;
+        // `js-build` and `rust-and-react` reset to Pending waiting on `checkout`!
+        assert_eq!(
+            graph.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_b")
+        );
+        assert_eq!(graph.nodes["checkout"].state, NodeState::Dispatched);
+        assert_eq!(
+            graph.nodes["checkout"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_b")
+        );
+        assert_eq!(graph.nodes["checkout"].attempt, 2);
+        assert_eq!(graph.nodes["checkout"].infra_requeues, 1);
+        assert_eq!(graph.nodes["js-build"].state, NodeState::Pending);
+        assert_eq!(graph.nodes["js-build"].unresolved_count, 1);
+        assert_eq!(graph.nodes["rust-and-react"].state, NodeState::Pending);
+        assert_eq!(graph.nodes["rust-and-react"].unresolved_count, 1);
+        assert!(out.actions.iter().any(|a| matches!(
+            a,
+            SchedulerAction::DispatchStep { step_id, runner_id, attempt: 2, .. }
+                if step_id == "checkout" && runner_id == "rn_linux_x86_64_b"
+        )));
+
+        // Completing checkout -> js-build -> rust-and-react all run on runner B
+        graph
+            .on_node_event("checkout", NodeEvent::Started, &mut runners, 110)
+            .unwrap();
+        let out2 = graph
+            .on_node_event(
+                "checkout",
+                NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 10,
+                },
+                &mut runners,
+                120,
+            )
+            .unwrap();
+        assert!(out2.actions.iter().any(|a| matches!(
+            a,
+            SchedulerAction::DispatchStep { step_id, runner_id, .. }
+                if step_id == "js-build" && runner_id == "rn_linux_x86_64_b"
+        )));
+    }
+
+    #[test]
+    fn affinity_opt_out_steps_spread_across_runners() {
+        let toml = r#"
+            [pipeline]
+            name = "spread-opt-out"
+            schema_version = 1
+
+            [step.shard-1]
+            target = { os = "linux", arch = "x86_64" }
+            affinity = "none"
+            exec = ["cargo", "test", "shard1"]
+
+            [step.shard-2]
+            target = { os = "linux", arch = "x86_64" }
+            affinity = "none"
+            exec = ["cargo", "test", "shard2"]
+        "#;
+        let (spec, _) = PipelineSpec::parse_toml(toml).unwrap();
+        let (mut graph, _) = RunGraph::compile("run_spread", &spec, &BTreeMap::new(), 1).unwrap();
+
+        let mut r1 = make_runner("rn_linux_x86_64_a", "linux", "x86_64", vec![]);
+        r1.max_concurrent_steps = 1;
+        let mut r2 = make_runner("rn_linux_x86_64_b", "linux", "x86_64", vec![]);
+        r2.max_concurrent_steps = 1;
+        let mut runners = vec![r1, r2];
+
+        let out = graph.try_dispatch_frontier(&mut runners, 10);
+        assert_eq!(out.actions.len(), 2);
+        assert!(graph.affinity_pins.is_empty());
+
+        let assigned_runners: std::collections::BTreeSet<String> = out
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                SchedulerAction::DispatchStep { runner_id, .. } => Some(runner_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(assigned_runners.len(), 2);
+        assert!(assigned_runners.contains("rn_linux_x86_64_a"));
+        assert!(assigned_runners.contains("rn_linux_x86_64_b"));
+    }
 }

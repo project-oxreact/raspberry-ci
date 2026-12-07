@@ -540,9 +540,19 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
 
     fn compute_unmet_demand(&self, state: &ServerState) -> HashMap<TargetTuple, usize> {
         let mut demand: HashMap<TargetTuple, usize> = HashMap::new();
-        let active_runs = state.active_runs.lock().unwrap();
+        let online_runner_ids: HashSet<String> = state
+            .store
+            .list_runners()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r.status == RunnerStatus::Online)
+            .map(|r| r.runner_id)
+            .collect();
 
-        for active in active_runs.values() {
+        let active_runs = state.active_runs.lock().unwrap();
+        let mut counted_affinity_groups: HashSet<(String, String)> = HashSet::new();
+
+        for (run_id, active) in active_runs.iter() {
             if active.graph.is_finished() {
                 continue;
             }
@@ -562,6 +572,18 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
                 }
                 if !self.config.aws.targets.contains_key(&target.display_key()) {
                     continue;
+                }
+                if let Some(key) = node.spec.effective_affinity_key() {
+                    // Never count steps waiting for a pinned, online runner as unmet demand
+                    if let Some(pinned_id) = active.graph.affinity_pins.get(&key)
+                        && online_runner_ids.contains(pinned_id)
+                    {
+                        continue;
+                    }
+                    // At most 1 instance can take an unpinned affinity group within a single run
+                    if !counted_affinity_groups.insert((run_id.clone(), key)) {
+                        continue;
+                    }
                 }
                 *demand.entry(target.clone()).or_insert(0) += 1;
             }
@@ -999,10 +1021,12 @@ mod tests {
 
             [step.x64-1]
             target = { os = "linux", arch = "x86_64" }
+            affinity = "none"
             exec = ["cargo", "build"]
 
             [step.x64-2]
             target = { os = "linux", arch = "x86_64" }
+            affinity = "none"
             exec = ["cargo", "test"]
 
             [step.arm-1]
@@ -1031,5 +1055,71 @@ mod tests {
         assert!(ok_tick.launch_errors.is_empty());
         let total_vcpus: u32 = scaler.tracked_instances().values().map(|i| i.vcpus).sum();
         assert_eq!(total_vcpus, 32);
+    }
+
+    #[tokio::test]
+    async fn scale_up_ignores_steps_waiting_for_pinned_online_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let clock = Arc::new(FakeClock::new(60_000 * SEC));
+        let provider = FakeCapacityProvider::new(clock.clone());
+        let mut scaler = ElasticScaler::new(test_config(), provider.clone(), clock.clone());
+
+        // Single online on-prem runner with max_concurrent_steps = 1
+        let on_prem = make_runner(
+            "rn_linux_x86_64_onprem1",
+            "linux",
+            "x86_64",
+            false,
+            0,
+            clock.now_ns(),
+        );
+        state.store.upsert_runner(&on_prem).unwrap();
+
+        // Two parallel steps sharing default linux/x86_64 affinity:
+        // step-a dispatches onto onprem1 (pinning the group), step-b waits on pinned_runner_busy.
+        let toml = r#"
+            [pipeline]
+            name = "pinned-wait"
+            schema_version = 1
+
+            [step.step-a]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "build"]
+
+            [step.step-b]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "test"]
+        "#;
+        let (run_id, _, _, snap) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        assert_eq!(
+            snap.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_onprem1")
+        );
+        // One step is dispatched, the other is waiting on pinned_runner_busy
+        let waiting_step = snap
+            .nodes
+            .values()
+            .find(|n| n.state == NodeState::Frontier)
+            .unwrap();
+        assert!(
+            waiting_step
+                .waiting_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("pinned_runner_busy")),
+            "expected pinned_runner_busy, got {:?}",
+            waiting_step.waiting_reason
+        );
+
+        // Even well past the 2-minute grace period, scaler MUST NOT launch an AWS instance
+        // for a step waiting on an online pinned runner.
+        scaler.tick(&state).await.unwrap();
+        clock.advance_secs(300);
+        let rep = scaler.tick(&state).await.unwrap();
+        assert!(rep.launched.is_empty());
+        assert!(provider.live_instances().is_empty());
+        let _ = run_id;
     }
 }

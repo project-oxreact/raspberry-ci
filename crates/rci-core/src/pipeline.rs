@@ -71,6 +71,10 @@ pub struct StepSpec {
     pub kind: StepKind,
     #[serde(default)]
     pub target: Option<TargetTuple>,
+    /// Optional run-level runner affinity key. Defaults to the step's target (`os/arch`) so all steps
+    /// for a target in one run execute on the same runner. Set `"none"` to opt out and spread freely.
+    #[serde(default)]
+    pub affinity: Option<String>,
     #[serde(default)]
     pub exec: Vec<String>,
     #[serde(default)]
@@ -101,6 +105,20 @@ pub struct StepSpec {
     pub dependencies: DependencySpec,
     #[serde(default)]
     pub cache: Option<CacheSpec>,
+}
+
+impl StepSpec {
+    /// Resolves the effective run-level affinity key for this step.
+    /// - `affinity = "none"` opts out (`None`), letting the step spread across any matching runner.
+    /// - `affinity = "<key>"` pins steps sharing `<key>` within a run to the same runner.
+    /// - Otherwise defaults to `target.display_key()` (e.g. `"linux/x86_64"`).
+    pub fn effective_affinity_key(&self) -> Option<String> {
+        match self.affinity.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("none") => None,
+            Some(v) if !v.is_empty() => Some(v.to_string()),
+            _ => self.target.as_ref().map(TargetTuple::display_key),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +308,7 @@ impl PipelineSpec {
                 StepSpec {
                     kind: StepKind::System,
                     target: None,
+                    affinity: None,
                     exec: vec!["sys.checkout".to_string()],
                     shell: None,
                     script: None,

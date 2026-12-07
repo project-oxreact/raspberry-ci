@@ -175,7 +175,49 @@ impl GpuSlotMatcher {
         runners: &[RunnerRecord],
         active_leases: &[GpuSlotLease],
     ) -> SlotMatchResult {
+        Self::match_step_with_affinity(target, resources, runners, active_leases, None)
+    }
+
+    pub fn match_step_with_affinity(
+        target: Option<&TargetTuple>,
+        resources: &ResourceSpec,
+        runners: &[RunnerRecord],
+        active_leases: &[GpuSlotLease],
+        pinned_runner: Option<&str>,
+    ) -> SlotMatchResult {
         let min_vram = resources.gpu_vram_min_bytes().ok().flatten().unwrap_or(0);
+
+        if let Some(pinned_id) = pinned_runner {
+            let Some(runner) = runners.iter().find(|r| r.runner_id == pinned_id) else {
+                return SlotMatchResult::Waiting {
+                    reason: format!("pinned_runner_unavailable[{pinned_id}]"),
+                };
+            };
+            if runner.status != RunnerStatus::Online {
+                return SlotMatchResult::Waiting {
+                    reason: format!("pinned_runner_unavailable[{pinned_id}]"),
+                };
+            }
+            if let Some(t) = target
+                && &runner.target != t
+            {
+                return SlotMatchResult::Waiting {
+                    reason: format!("pinned_runner_target_mismatch[{pinned_id}]"),
+                };
+            }
+            if runner.active_steps >= runner.max_concurrent_steps {
+                return SlotMatchResult::Waiting {
+                    reason: format!("pinned_runner_busy[{pinned_id}]"),
+                };
+            }
+            if resources.gpu == 0 {
+                return SlotMatchResult::Matched {
+                    runner_id: runner.runner_id.clone(),
+                    gpu_device_ids: vec![],
+                };
+            }
+            return Self::match_gpus_on_runner(runner, target, resources, min_vram, active_leases);
+        }
 
         let target_runners: Vec<&RunnerRecord> = runners
             .iter()
@@ -287,6 +329,69 @@ impl GpuSlotMatcher {
         } else {
             SlotMatchResult::Waiting {
                 reason: format!("no_eligible_runner[{target_str}]"),
+            }
+        }
+    }
+
+    fn match_gpus_on_runner(
+        runner: &RunnerRecord,
+        target: Option<&TargetTuple>,
+        resources: &ResourceSpec,
+        min_vram: u64,
+        active_leases: &[GpuSlotLease],
+    ) -> SlotMatchResult {
+        let matching_gpus: Vec<&GpuDevice> = runner
+            .gpus
+            .iter()
+            .filter(|g| {
+                let api_ok = match resources.gpu_api {
+                    Some(api) => g.supported_apis.contains(&api),
+                    None => true,
+                };
+                let vram_ok = g.vram_total_bytes >= min_vram;
+                api_ok && vram_ok
+            })
+            .collect();
+
+        let target_str = target
+            .map(|t| t.display_key())
+            .unwrap_or_else(|| "any".to_string());
+        let api_str = resources.gpu_api.map(|a| a.as_str()).unwrap_or("any");
+
+        if matching_gpus.len() < resources.gpu as usize {
+            return SlotMatchResult::Waiting {
+                reason: format!("no_capable_gpu[{api_str}] on {target_str}"),
+            };
+        }
+
+        let available_gpus: Vec<&GpuDevice> = matching_gpus
+            .into_iter()
+            .filter(|g| {
+                let leases_on_dev: Vec<&GpuSlotLease> = active_leases
+                    .iter()
+                    .filter(|l| l.runner_id == runner.runner_id && l.device_id == g.device_id)
+                    .collect();
+                if resources.gpu_exclusive {
+                    leases_on_dev.is_empty()
+                } else {
+                    !leases_on_dev.iter().any(|l| l.exclusive)
+                }
+            })
+            .collect();
+
+        if available_gpus.len() >= resources.gpu as usize {
+            let ids = available_gpus
+                .into_iter()
+                .take(resources.gpu as usize)
+                .map(|g| g.device_id.clone())
+                .collect();
+            SlotMatchResult::Matched {
+                runner_id: runner.runner_id.clone(),
+                gpu_device_ids: ids,
+            }
+        } else {
+            SlotMatchResult::Waiting {
+                reason: format!("gpu_slot[{api_str}] on {target_str}"),
             }
         }
     }

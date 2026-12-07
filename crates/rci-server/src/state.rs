@@ -650,13 +650,15 @@ impl ServerState {
             if active.graph.is_finished() {
                 continue;
             }
-            let affected: Vec<(String, String)> = active
-                .graph
-                .nodes
-                .values()
-                .filter_map(|n| {
-                    let assigned = n.assigned_runner.as_ref()?;
-                    if marked_offline.contains(assigned)
+            let mut run_changed = false;
+            for lost_runner_id in &marked_offline {
+                let has_pin = active
+                    .graph
+                    .affinity_pins
+                    .values()
+                    .any(|rid| rid == lost_runner_id);
+                let has_active_node = active.graph.nodes.values().any(|n| {
+                    n.assigned_runner.as_deref() == Some(lost_runner_id.as_str())
                         && matches!(
                             n.state,
                             NodeState::Dispatched
@@ -664,24 +666,16 @@ impl ServerState {
                                 | NodeState::Ready
                                 | NodeState::Stopping
                         )
-                    {
-                        Some((n.id.clone(), assigned.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
+                });
+                if !has_pin && !has_active_node {
+                    continue;
+                }
 
-            if affected.is_empty() {
-                continue;
-            }
-
-            for (step_id, lost_runner_id) in affected {
                 let reason = format!("runner `{lost_runner_id}` missed heartbeats");
                 self.store.append_audit_event(
                     &self.signer,
                     run_id,
-                    Some(step_id.clone()),
+                    None,
                     "RunnerLost",
                     now_ns,
                     Actor {
@@ -695,35 +689,39 @@ impl ServerState {
                     }),
                 )?;
 
-                let out = active.graph.on_node_event(
-                    &step_id,
-                    NodeEvent::RunnerLost { reason },
+                let out = active.graph.handle_runner_loss(
+                    lost_runner_id,
+                    false,
+                    &reason,
                     &mut runners,
                     now_ns,
-                )?;
+                );
                 self.record_decisions(run_id, out.decisions)?;
                 self.enqueue_actions(&active.graph, &active.pipeline_env, out.actions)?;
+                run_changed = true;
             }
 
-            let snap = active.graph.snapshot();
-            let finished_at = if snap.is_finished { Some(now_ns) } else { None };
-            self.store.update_run_snapshot(run_id, &snap, finished_at)?;
-            if snap.is_finished {
-                self.store.append_audit_event(
-                    &self.signer,
-                    run_id,
-                    None,
-                    "RunFinished",
-                    now_ns,
-                    Actor {
-                        kind: ActorKind::Server,
-                        id: "rci-server".to_string(),
-                        cert_fingerprint: None,
-                    },
-                    serde_json::json!({ "status": snap.status }),
-                )?;
+            if run_changed {
+                let snap = active.graph.snapshot();
+                let finished_at = if snap.is_finished { Some(now_ns) } else { None };
+                self.store.update_run_snapshot(run_id, &snap, finished_at)?;
+                if snap.is_finished {
+                    self.store.append_audit_event(
+                        &self.signer,
+                        run_id,
+                        None,
+                        "RunFinished",
+                        now_ns,
+                        Actor {
+                            kind: ActorKind::Server,
+                            id: "rci-server".to_string(),
+                            cert_fingerprint: None,
+                        },
+                        serde_json::json!({ "status": snap.status }),
+                    )?;
+                }
+                let _ = self.frontier_tx.send(snap);
             }
-            let _ = self.frontier_tx.send(snap);
         }
 
         for r in &runners {
@@ -809,6 +807,11 @@ impl ServerState {
                 if active.graph.is_finished() {
                     continue;
                 }
+                let has_pin = active
+                    .graph
+                    .affinity_pins
+                    .values()
+                    .any(|rid| rid == &notice.runner_id);
                 let affected: Vec<String> = active
                     .graph
                     .nodes
@@ -826,11 +829,11 @@ impl ServerState {
                     .map(|n| n.id.clone())
                     .collect();
 
-                if affected.is_empty() {
+                if !has_pin && affected.is_empty() {
                     continue;
                 }
 
-                for step_id in affected {
+                for step_id in &affected {
                     self.store.append_audit_event(
                         &self.signer,
                         run_id,
@@ -849,18 +852,6 @@ impl ServerState {
                             "notice_time": notice.notice_time,
                         }),
                     )?;
-
-                    let out = active.graph.on_node_event(
-                        &step_id,
-                        NodeEvent::Preempted {
-                            reason: notice.reason.clone(),
-                        },
-                        &mut runners,
-                        now,
-                    )?;
-                    self.record_decisions(run_id, out.decisions)?;
-                    self.enqueue_actions(&active.graph, &active.pipeline_env, out.actions)?;
-
                     {
                         let mut broker = self.broker.lock().unwrap();
                         broker
@@ -874,9 +865,18 @@ impl ServerState {
                                 graceful: true,
                             });
                     }
-
-                    requeued_steps.push((run_id.clone(), step_id));
+                    requeued_steps.push((run_id.clone(), step_id.clone()));
                 }
+
+                let out = active.graph.handle_runner_loss(
+                    &notice.runner_id,
+                    true,
+                    &notice.reason,
+                    &mut runners,
+                    now,
+                );
+                self.record_decisions(run_id, out.decisions)?;
+                self.enqueue_actions(&active.graph, &active.pipeline_env, out.actions)?;
 
                 let snap = active.graph.snapshot();
                 let finished_at = if snap.is_finished { Some(now) } else { None };
@@ -1276,5 +1276,114 @@ mod tests {
         );
         assert_eq!(snap.nodes["compile"].infra_requeues, 1);
         assert_eq!(snap.nodes["compile"].attempt, 2);
+    }
+
+    #[test]
+    fn spot_preemption_restarts_pinned_affinity_group_from_root_on_another_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let now = now_ns();
+
+        let mut spot = test_runner("rn_linux_x86_64_ec2_spot", "linux", "x86_64", now);
+        spot.labels.insert("elastic".to_string(), "true".to_string());
+        state.store.upsert_runner(&spot).unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "spot-affinity-restart"
+            schema_version = 1
+
+            [step.checkout]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["git", "fetch"]
+            retries = 0
+
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "build"]
+            retries = 0
+            [step.build.dependencies]
+            requires = ["checkout"]
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        // checkout succeeds on spot; build starts on spot
+        state
+            .handle_runner_event(RunnerStepEventReport {
+                runner_id: "rn_linux_x86_64_ec2_spot".to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                run_id: run_id.clone(),
+                step_id: "checkout".to_string(),
+                attempt: 1,
+                event: NodeEvent::Started,
+                manifest: None,
+                gpu_binding: None,
+                emitted_subgraph_toml: None,
+                signature: String::new(),
+            })
+            .unwrap();
+        state
+            .handle_runner_event(RunnerStepEventReport {
+                runner_id: "rn_linux_x86_64_ec2_spot".to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                run_id: run_id.clone(),
+                step_id: "checkout".to_string(),
+                attempt: 1,
+                event: NodeEvent::Succeeded {
+                    exit_code: 0,
+                    duration_ms: 50,
+                },
+                manifest: None,
+                gpu_binding: None,
+                emitted_subgraph_toml: None,
+                signature: String::new(),
+            })
+            .unwrap();
+        state
+            .handle_runner_event(RunnerStepEventReport {
+                runner_id: "rn_linux_x86_64_ec2_spot".to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                run_id: run_id.clone(),
+                step_id: "build".to_string(),
+                attempt: 1,
+                event: NodeEvent::Started,
+                manifest: None,
+                gpu_binding: None,
+                emitted_subgraph_toml: None,
+                signature: String::new(),
+            })
+            .unwrap();
+
+        // Another runner is online when Spot interruption fires
+        let backup = test_runner("rn_linux_x86_64_backup", "linux", "x86_64", now);
+        state.store.upsert_runner(&backup).unwrap();
+
+        let resp = state
+            .handle_runner_interrupt(RunnerInterruptNotice {
+                runner_id: "rn_linux_x86_64_ec2_spot".to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                kind: InterruptKind::SpotInterruption,
+                action: Some("terminate".to_string()),
+                notice_time: Some("2026-12-07T20:02:00Z".to_string()),
+                reason: "EC2 Spot interruption notice".to_string(),
+            })
+            .unwrap();
+        assert!(resp.cordoned);
+
+        let snap = state.store.get_run_snapshot(&run_id).unwrap();
+        assert_eq!(
+            snap.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_backup")
+        );
+        // `checkout` re-runs on backup, and `build` waits on `checkout` again
+        assert_eq!(snap.nodes["checkout"].state, NodeState::Dispatched);
+        assert_eq!(
+            snap.nodes["checkout"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_backup")
+        );
+        assert_eq!(snap.nodes["build"].state, NodeState::Pending);
+        assert_eq!(snap.nodes["build"].unresolved_count, 1);
     }
 }
