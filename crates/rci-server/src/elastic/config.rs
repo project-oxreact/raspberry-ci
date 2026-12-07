@@ -1,0 +1,241 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use rci_core::pipeline::TargetTuple;
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_MAX_INSTANCES: usize = 2;
+pub const DEFAULT_SCALE_UP_GRACE_SECS: u64 = 120;
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 6 * 3600;
+pub const DEFAULT_LAUNCH_TIMEOUT_SECS: u64 = 900;
+pub const DEFAULT_RECONCILE_INTERVAL_SECS: u64 = 15;
+pub const DEFAULT_TOKEN_TTL_SECS: u64 = 900;
+pub const DEFAULT_AWS_REGION: &str = "eu-north-1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ElasticConfig {
+    /// Elastic overflow is strictly opt-in (off by default).
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Unique identifier for this control plane instance, written to `rci:server` EC2 tags
+    /// and `/rci/enroll/<server_id>/...` SSM parameters so servers never collide.
+    #[serde(default = "default_server_id")]
+    pub server_id: String,
+
+    /// Control-plane base URL reachable over Tailscale (e.g. `http://rci-server.tailnet-example.ts.net:8443`).
+    #[serde(default)]
+    pub server_url: String,
+
+    /// Hard cap on simultaneously running/launching elastic instances across all targets.
+    #[serde(default = "default_max_instances")]
+    pub max_instances: usize,
+
+    /// How long ready steps must wait without an eligible runner before scaling up.
+    #[serde(default = "default_scale_up_grace_secs")]
+    pub scale_up_grace_secs: u64,
+
+    /// Terminate an elastic runner after it has been idle for this many seconds.
+    #[serde(default = "default_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+
+    /// Hard upper bound on instance lifetime even if busy or control plane restarted.
+    #[serde(default = "default_max_lifetime_secs")]
+    pub max_lifetime_secs: u64,
+
+    /// Terminate a launched instance if it fails to enroll and heartbeat within this window.
+    #[serde(default = "default_launch_timeout_secs")]
+    pub launch_timeout_secs: u64,
+
+    /// How often the scaler evaluates demand and idle/backstop timers.
+    #[serde(default = "default_reconcile_interval_secs")]
+    pub reconcile_interval_secs: u64,
+
+    /// TTL for one-time enrollment tokens minted per launched instance.
+    #[serde(default = "default_token_ttl_secs")]
+    pub token_ttl_secs: u64,
+
+    /// AWS EC2 Spot provider configuration.
+    #[serde(default)]
+    pub aws: AwsElasticConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AwsElasticConfig {
+    #[serde(default = "default_aws_region")]
+    pub region: String,
+
+    /// SSM Parameter Store prefix for one-time enrollment token handoff (default `/rci/enroll`).
+    #[serde(default = "default_ssm_token_prefix")]
+    pub ssm_token_prefix: String,
+
+    /// Per-target launch template and Spot instance type pool.
+    /// Only `linux/x86_64` and `linux/aarch64` are permitted.
+    #[serde(default)]
+    pub targets: BTreeMap<String, AwsTargetConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AwsTargetConfig {
+    pub launch_template_id: String,
+    #[serde(default = "default_lt_version")]
+    pub launch_template_version: String,
+    pub instance_types: Vec<String>,
+}
+
+impl Default for ElasticConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_id: default_server_id(),
+            server_url: String::new(),
+            max_instances: default_max_instances(),
+            scale_up_grace_secs: default_scale_up_grace_secs(),
+            idle_timeout_secs: default_idle_timeout_secs(),
+            max_lifetime_secs: default_max_lifetime_secs(),
+            launch_timeout_secs: default_launch_timeout_secs(),
+            reconcile_interval_secs: default_reconcile_interval_secs(),
+            token_ttl_secs: default_token_ttl_secs(),
+            aws: AwsElasticConfig::default(),
+        }
+    }
+}
+
+impl Default for AwsElasticConfig {
+    fn default() -> Self {
+        Self {
+            region: default_aws_region(),
+            ssm_token_prefix: default_ssm_token_prefix(),
+            targets: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_server_id() -> String {
+    "rci-main".to_string()
+}
+
+fn default_max_instances() -> usize {
+    DEFAULT_MAX_INSTANCES
+}
+
+fn default_scale_up_grace_secs() -> u64 {
+    DEFAULT_SCALE_UP_GRACE_SECS
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    DEFAULT_IDLE_TIMEOUT_SECS
+}
+
+fn default_max_lifetime_secs() -> u64 {
+    DEFAULT_MAX_LIFETIME_SECS
+}
+
+fn default_launch_timeout_secs() -> u64 {
+    DEFAULT_LAUNCH_TIMEOUT_SECS
+}
+
+fn default_reconcile_interval_secs() -> u64 {
+    DEFAULT_RECONCILE_INTERVAL_SECS
+}
+
+fn default_token_ttl_secs() -> u64 {
+    DEFAULT_TOKEN_TTL_SECS
+}
+
+fn default_aws_region() -> String {
+    DEFAULT_AWS_REGION.to_string()
+}
+
+fn default_ssm_token_prefix() -> String {
+    "/rci/enroll".to_string()
+}
+
+fn default_lt_version() -> String {
+    "$Default".to_string()
+}
+
+pub fn is_supported_elastic_target(target: &TargetTuple) -> bool {
+    target.os == "linux" && matches!(target.arch.as_str(), "x86_64" | "aarch64")
+}
+
+pub fn is_burstable_t_family(instance_type: &str) -> bool {
+    let lower = instance_type.trim().to_ascii_lowercase();
+    lower.starts_with("t2.")
+        || lower.starts_with("t3.")
+        || lower.starts_with("t3a.")
+        || lower.starts_with("t4g.")
+}
+
+impl ElasticConfig {
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read elastic config at {}", path.display()))?;
+        let cfg: Self = toml::from_str(&raw)
+            .with_context(|| format!("failed to parse elastic config at {}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.server_id.trim().is_empty() {
+            bail!("elastic.server_id must not be empty");
+        }
+        if self.max_instances == 0 {
+            bail!("elastic.max_instances must be at least 1 when enabled");
+        }
+        if self.aws.region.trim().is_empty() {
+            bail!("elastic.aws.region must not be empty");
+        }
+        if self.aws.targets.is_empty() {
+            bail!("elastic.aws.targets must configure at least one target (linux/x86_64 or linux/aarch64)");
+        }
+        for (key, target_cfg) in &self.aws.targets {
+            let (os, arch) = key.split_once('/').ok_or_else(|| {
+                anyhow::anyhow!("invalid target key `{key}`; expected `linux/x86_64` or `linux/aarch64`")
+            })?;
+            let tuple = TargetTuple {
+                os: os.to_string(),
+                arch: arch.to_string(),
+            };
+            if !is_supported_elastic_target(&tuple) {
+                bail!(
+                    "unsupported elastic target `{key}`; only `linux/x86_64` and `linux/aarch64` are allowed"
+                );
+            }
+            if target_cfg.launch_template_id.trim().is_empty() {
+                bail!("elastic.aws.targets.{key}.launch_template_id must not be empty");
+            }
+            if target_cfg.instance_types.is_empty() {
+                bail!("elastic.aws.targets.{key}.instance_types must list at least one compute instance type");
+            }
+            for itype in &target_cfg.instance_types {
+                if is_burstable_t_family(itype) {
+                    bail!(
+                        "burstable instance type `{itype}` is forbidden for elastic runners; use compute-optimized families (c7i/c7a/c5/c5a/c8g/c7g/c6g)"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn configured_target_keys(&self) -> Vec<TargetTuple> {
+        self.aws
+            .targets
+            .keys()
+            .filter_map(|k| {
+                let (os, arch) = k.split_once('/')?;
+                Some(TargetTuple {
+                    os: os.to_string(),
+                    arch: arch.to_string(),
+                })
+            })
+            .collect()
+    }
+}

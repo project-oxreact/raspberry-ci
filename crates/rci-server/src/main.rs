@@ -1,3 +1,4 @@
+mod elastic;
 mod routes;
 mod state;
 
@@ -52,6 +53,9 @@ enum Commands {
         /// Mark a runner offline if no heartbeat is received within this many seconds.
         #[arg(long, env = "RCI_HEARTBEAT_TIMEOUT_SECS", default_value_t = 60)]
         heartbeat_timeout_secs: u64,
+        /// Optional TOML configuration enabling elastic AWS EC2 Spot overflow runners (off by default).
+        #[arg(long, env = "RCI_ELASTIC_CONFIG")]
+        elastic_config: Option<PathBuf>,
     },
     /// Generate a fresh one-time runner enrollment token.
     Token {
@@ -94,12 +98,29 @@ async fn main() -> Result<()> {
             embedded_runner,
             base_workspace,
             heartbeat_timeout_secs,
+            elastic_config,
         } => {
             let state = ServerState::load(&cli.data_dir, cli.passphrase.as_deref())?;
             if embedded_runner {
                 spawn_embedded_runner(state.clone(), base_workspace);
             }
             spawn_heartbeat_monitor(state.clone(), heartbeat_timeout_secs);
+
+            let elastic_enabled = if let Some(cfg_path) = elastic_config {
+                let cfg = elastic::config::ElasticConfig::load_from_file(&cfg_path)?;
+                if cfg.enabled {
+                    start_elastic_provider(state.clone(), cfg).await?;
+                    true
+                } else {
+                    tracing::info!(
+                        path = %cfg_path.display(),
+                        "elastic config loaded with enabled=false; overflow capacity disabled"
+                    );
+                    false
+                }
+            } else {
+                false
+            };
 
             let app = build_router(state.clone());
             let addr: SocketAddr = bind.parse()?;
@@ -109,6 +130,7 @@ async fn main() -> Result<()> {
                 ledger_pubkey = %state.signer.pubkey_hex(),
                 embedded_runner,
                 heartbeat_timeout_secs,
+                elastic_enabled,
                 "Raspberry CI control plane listening"
             );
             let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -117,6 +139,15 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn start_elastic_provider(
+    _state: Arc<ServerState>,
+    _cfg: elastic::config::ElasticConfig,
+) -> Result<()> {
+    anyhow::bail!(
+        "elastic AWS capacity is enabled in config, but rci-server was built without the `aws-ec2` feature; rebuild with `cargo build -p rci-server --features aws-ec2`"
+    )
 }
 
 /// Periodically marks runners offline when heartbeats stop and recovers their steps.
