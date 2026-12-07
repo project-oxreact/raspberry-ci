@@ -231,19 +231,22 @@ impl ServerState {
             .get_mut(&report.run_id)
             .ok_or_else(|| anyhow::anyhow!("run `{}` is not active", report.run_id))?;
 
-        // Reject/ignore stale reports from a runner or attempt that has already been superseded.
+        // Reject/ignore stale reports from a runner or attempt that has already been superseded,
+        // requeued, reset, or finished.
         if let Some(node) = active.graph.nodes.get(&report.step_id) {
-            let stale_attempt = report.attempt != 0 && node.attempt != report.attempt;
-            let wrong_runner = node
-                .assigned_runner
-                .as_deref()
-                .is_some_and(|r| r != report.runner_id.as_str());
-            if node.state.is_terminal() || stale_attempt || wrong_runner {
+            let active_state = matches!(
+                node.state,
+                NodeState::Dispatched | NodeState::Running | NodeState::Ready | NodeState::Stopping
+            );
+            let runner_matches = node.assigned_runner.as_deref() == Some(report.runner_id.as_str());
+            let attempt_matches = node.attempt == report.attempt;
+            if !active_state || !runner_matches || !attempt_matches {
                 tracing::debug!(
                     run_id = %report.run_id,
                     step_id = %report.step_id,
                     report_runner = %report.runner_id,
                     report_attempt = report.attempt,
+                    current_state = ?node.state,
                     current_attempt = node.attempt,
                     current_runner = ?node.assigned_runner,
                     "ignoring stale runner step event"
@@ -1385,5 +1388,233 @@ mod tests {
         );
         assert_eq!(snap.nodes["build"].state, NodeState::Pending);
         assert_eq!(snap.nodes["build"].unresolved_count, 1);
+    }
+
+    fn review_ev(
+        state: &ServerState,
+        runner: &str,
+        run_id: &str,
+        step: &str,
+        attempt: u32,
+        event: NodeEvent,
+    ) -> FrontierSnapshot {
+        state
+            .handle_runner_event(RunnerStepEventReport {
+                runner_id: runner.to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                run_id: run_id.to_string(),
+                step_id: step.to_string(),
+                attempt,
+                event,
+                manifest: None,
+                gpu_binding: None,
+                emitted_subgraph_toml: None,
+                signature: String::new(),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn review_stale_event_after_group_restart_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let t0: u64 = 1_000_000_000_000;
+        let timeout_ns: u64 = 60 * 1_000_000_000;
+        state
+            .store
+            .upsert_runner(&test_runner("rn_linux_x86_64_a", "linux", "x86_64", t0))
+            .unwrap();
+        let toml = r#"
+            [pipeline]
+            name = "stale"
+            schema_version = 1
+            [step.checkout]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            retries = 1
+            [step.build.dependencies]
+            requires = ["checkout"]
+            [step.test]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.test.dependencies]
+            requires = ["build"]
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        let a = "rn_linux_x86_64_a";
+        review_ev(&state, a, &run_id, "checkout", 1, NodeEvent::Started);
+        review_ev(
+            &state,
+            a,
+            &run_id,
+            "checkout",
+            1,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        );
+        let s = review_ev(&state, a, &run_id, "build", 1, NodeEvent::Started);
+        assert_eq!(s.nodes["build"].state, NodeState::Running);
+
+        let t1 = t0 + timeout_ns + 1_000_000_000;
+        state
+            .store
+            .upsert_runner(&test_runner("rn_linux_x86_64_b", "linux", "x86_64", t1))
+            .unwrap();
+        state.reap_stale_runners(t1, timeout_ns).unwrap();
+
+        // Runner A was only partitioned; its late Succeeded for build attempt 1 MUST be ignored.
+        let s = review_ev(
+            &state,
+            a,
+            &run_id,
+            "build",
+            1,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        );
+        assert_eq!(s.nodes["build"].state, NodeState::Pending);
+        assert_eq!(s.nodes["test"].state, NodeState::Pending);
+        assert_eq!(s.nodes["test"].unresolved_count, 1);
+
+        // Once checkout finishes on B, build must dispatch to B as attempt 2 (and test stays Pending).
+        let b = "rn_linux_x86_64_b";
+        review_ev(&state, b, &run_id, "checkout", 2, NodeEvent::Started);
+        let s = review_ev(
+            &state,
+            b,
+            &run_id,
+            "checkout",
+            2,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        );
+        assert_eq!(s.nodes["build"].state, NodeState::Dispatched);
+        assert_eq!(s.nodes["build"].assigned_runner.as_deref(), Some(b));
+        assert_eq!(s.nodes["build"].attempt, 2);
+        assert_eq!(s.nodes["test"].state, NodeState::Pending);
+    }
+
+    #[test]
+    fn review_stale_started_on_requeued_step_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let t0: u64 = 1_000_000_000_000;
+        let timeout_ns: u64 = 60 * 1_000_000_000;
+        let a = "rn_windows_x86_64_a";
+        state
+            .store
+            .upsert_runner(&test_runner(a, "windows", "x86_64", t0))
+            .unwrap();
+        let toml = r#"
+            [pipeline]
+            name = "stale2"
+            schema_version = 1
+            [step.build]
+            target = { os = "windows", arch = "x86_64" }
+            exec = ["true"]
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        state.broker.lock().unwrap().pending_dispatches.clear();
+        let t1 = t0 + timeout_ns + 1_000_000_000;
+        state.reap_stale_runners(t1, timeout_ns).unwrap();
+
+        // Delayed Started from dead runner A for attempt 1 MUST be ignored (node stays Frontier, unassigned).
+        let s = review_ev(&state, a, &run_id, "build", 1, NodeEvent::Started);
+        assert_eq!(s.nodes["build"].state, NodeState::Frontier);
+        assert_eq!(s.nodes["build"].assigned_runner, None);
+    }
+
+    #[test]
+    fn review_spot_interrupt_then_runner_failed_report_does_not_skip_deps() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let now = now_ns();
+        let e = "rn_linux_x86_64_ec2_a";
+        let mut spot = test_runner(e, "linux", "x86_64", now);
+        spot.labels.insert("elastic".to_string(), "true".to_string());
+        state.store.upsert_runner(&spot).unwrap();
+        let toml = r#"
+            [pipeline]
+            name = "spot2"
+            schema_version = 1
+            [step.checkout]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.build.dependencies]
+            requires = ["checkout"]
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        review_ev(&state, e, &run_id, "checkout", 1, NodeEvent::Started);
+        review_ev(
+            &state,
+            e,
+            &run_id,
+            "checkout",
+            1,
+            NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        );
+        review_ev(&state, e, &run_id, "build", 1, NodeEvent::Started);
+        state
+            .handle_runner_interrupt(RunnerInterruptNotice {
+                runner_id: e.to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                kind: InterruptKind::SpotInterruption,
+                action: Some("terminate".into()),
+                notice_time: None,
+                reason: "spot".to_string(),
+            })
+            .unwrap();
+
+        // The interrupted runner reports the killed step as Failed (attempt 1) -> MUST be ignored!
+        let s = review_ev(
+            &state,
+            e,
+            &run_id,
+            "build",
+            1,
+            NodeEvent::Failed {
+                exit_code: Some(143),
+                reason: "spot".into(),
+                duration_ms: 1,
+            },
+        );
+        assert_eq!(s.nodes["checkout"].state, NodeState::Frontier);
+        assert_eq!(s.nodes["build"].state, NodeState::Pending);
+        assert_eq!(s.nodes["build"].unresolved_count, 1);
+
+        // When a new on-prem runner appears, ONLY `checkout` dispatches (`build` waits on `checkout`).
+        let mut op = test_runner("rn_linux_x86_64_onprem", "linux", "x86_64", now);
+        op.max_concurrent_steps = 4;
+        state.store.upsert_runner(&op).unwrap();
+        state.tick_frontiers().unwrap();
+        let s = state.store.get_run_snapshot(&run_id).unwrap();
+        assert_eq!(s.nodes["checkout"].state, NodeState::Dispatched);
+        assert_eq!(
+            s.nodes["checkout"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_onprem")
+        );
+        assert_eq!(s.nodes["build"].state, NodeState::Pending);
+        assert_eq!(s.nodes["build"].assigned_runner, None);
     }
 }

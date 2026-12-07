@@ -135,6 +135,8 @@ pub struct RunNode {
     pub attempt: u32,
     #[serde(default)]
     pub infra_requeues: u32,
+    #[serde(default)]
+    pub generation: u32,
     pub waiting_reason: Option<String>,
     pub assigned_runner: Option<String>,
     pub assigned_gpus: Vec<String>,
@@ -308,6 +310,7 @@ impl RunGraph {
                     fifo_seq: 0,
                     attempt: 0,
                     infra_requeues: 0,
+                    generation: 0,
                     waiting_reason: None,
                     assigned_runner: None,
                     assigned_gpus: vec![],
@@ -412,8 +415,9 @@ impl RunGraph {
     ) {
         let seq = self.next_fifo_seq;
         self.next_fifo_seq += 1;
-        if let Some(node) = self.nodes.get_mut(node_id) {
-            if matches!(
+        if let Some(node) = self.nodes.get_mut(node_id)
+            && node.unresolved_count == 0
+            && matches!(
                 node.state,
                 NodeState::Pending
                     | NodeState::Dispatched
@@ -421,26 +425,29 @@ impl RunGraph {
                     | NodeState::Ready
                     | NodeState::Stopping
                     | NodeState::Failed
-            ) {
-                node.state = NodeState::Frontier;
-                node.fifo_seq = seq;
-                node.entered_frontier_ns = Some(now_ns);
-                node.waiting_reason = None;
-                node.assigned_runner = None;
-                node.assigned_gpus.clear();
-                node.trace.push(TraceEntry {
-                    timestamp_ns: now_ns,
-                    state: NodeState::Frontier,
-                    summary: "Entered Active Frontier".to_string(),
-                    detail: Some(reason.to_string()),
-                });
-                decisions.push(SchedulerDecision {
-                    step_id: Some(node_id.to_string()),
-                    decision_type: "sys.scheduler.frontier_admit".to_string(),
-                    reason: reason.to_string(),
-                    timestamp_ns: now_ns,
-                });
+            )
+        {
+            if node.state != NodeState::Pending {
+                node.generation = node.generation.saturating_add(1);
             }
+            node.state = NodeState::Frontier;
+            node.fifo_seq = seq;
+            node.entered_frontier_ns = Some(now_ns);
+            node.waiting_reason = None;
+            node.assigned_runner = None;
+            node.assigned_gpus.clear();
+            node.trace.push(TraceEntry {
+                timestamp_ns: now_ns,
+                state: NodeState::Frontier,
+                summary: "Entered Active Frontier".to_string(),
+                detail: Some(reason.to_string()),
+            });
+            decisions.push(SchedulerDecision {
+                step_id: Some(node_id.to_string()),
+                decision_type: "sys.scheduler.frontier_admit".to_string(),
+                reason: reason.to_string(),
+                timestamp_ns: now_ns,
+            });
         }
     }
 
@@ -530,6 +537,7 @@ impl RunGraph {
                     let attempt = if let Some(node) = self.nodes.get_mut(&step_id) {
                         node.state = NodeState::Dispatched;
                         node.attempt += 1;
+                        node.generation = node.generation.saturating_add(1);
                         node.waiting_reason = None;
                         node.assigned_runner = Some(runner_id.clone());
                         node.assigned_gpus = gpu_device_ids.clone();
@@ -1087,6 +1095,7 @@ impl RunGraph {
                     if count_as_infra {
                         node.infra_requeues += 1;
                     }
+                    node.generation = node.generation.saturating_add(1);
                     node.state = NodeState::Pending;
                     node.assigned_runner = None;
                     node.assigned_gpus.clear();
@@ -1299,6 +1308,7 @@ impl RunGraph {
                     fifo_seq: 0,
                     attempt: 0,
                     infra_requeues: 0,
+                    generation: 0,
                     waiting_reason: None,
                     assigned_runner: None,
                     assigned_gpus: vec![],
