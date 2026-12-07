@@ -1,4 +1,4 @@
-import { For, Show, createSignal, onMount } from "solid-js";
+import { For, Show, createEffect, createSignal, onMount } from "solid-js";
 import { api, formatNsTime } from "../api";
 import type { AuditEvent, RunDiff, RunSummary, SecretMetadata } from "../types";
 
@@ -26,7 +26,10 @@ export function VaultDiffView(props: VaultDiffViewProps) {
 
   onMount(() => {
     void loadVault();
-    if (props.runs.length >= 2) {
+  });
+
+  createEffect(() => {
+    if (!runA() && !runB() && props.runs.length >= 2) {
       setRunA(props.runs[1].run_id);
       setRunB(props.runs[0].run_id);
     }
@@ -67,9 +70,9 @@ export function VaultDiffView(props: VaultDiffViewProps) {
 
   return (
     <div class="workspace">
-      <div class="scroll-body" style={{ display: "grid", "grid-template-columns": "1fr 1fr", gap: "18px" }}>
+      <div class="scroll-body vault-grid">
         {/* LEFT COLUMN: BUILT-IN ENCRYPTED VAULT */}
-        <div>
+        <div class="vault-col">
           <div class="panel-header" style={{ padding: "6px 0", background: "transparent" }}>
             <span>Built-In Encrypted Vault (XChaCha20-Poly1305)</span>
             <button class="btn" onClick={rotateKek}>Rotate Master KEK</button>
@@ -79,7 +82,7 @@ export function VaultDiffView(props: VaultDiffViewProps) {
             <div class="code-block mono status-valid" style={{ "margin-top": "8px" }}>{notice()}</div>
           </Show>
 
-          <form onSubmit={saveSecret} style={{ display: "grid", "grid-template-columns": "1fr 1fr", gap: "6px", margin: "10px 0" }}>
+          <form onSubmit={saveSecret} class="secret-form">
             <input placeholder="Secret name (e.g. test_dataset_token)" value={name()} onInput={(e) => setName(e.currentTarget.value)} required />
             <input type="password" placeholder="Plaintext value (never shown again)" value={value()} onInput={(e) => setValue(e.currentTarget.value)} required />
             <input placeholder="Allowed steps (comma-sep or empty for *)" value={allowedSteps()} onInput={(e) => setAllowedSteps(e.currentTarget.value)} />
@@ -87,6 +90,7 @@ export function VaultDiffView(props: VaultDiffViewProps) {
           </form>
 
           <div class="section-title">Stored Secrets Metadata ({secrets().length})</div>
+          <div class="table-wrap">
           <table class="dense mono">
             <thead>
               <tr>
@@ -113,8 +117,10 @@ export function VaultDiffView(props: VaultDiffViewProps) {
               </For>
             </tbody>
           </table>
+          </div>
 
           <div class="section-title">Vault &amp; Lease Audit Log ({vaultAudit().length})</div>
+          <div class="table-wrap">
           <table class="dense mono">
             <thead>
               <tr><th>TIME</th><th>EVENT</th><th>STEP</th><th>DETAIL</th></tr>
@@ -123,7 +129,7 @@ export function VaultDiffView(props: VaultDiffViewProps) {
               <For each={vaultAudit().slice(0, 20)}>
                 {(ev) => (
                   <tr>
-                    <td style={{ color: "var(--text-muted)" }}>{formatNsTime(ev.timestamp_ns).slice(11, 19)}</td>
+                    <td style={{ color: "var(--text-muted)", "white-space": "nowrap" }}>{formatNsTime(ev.timestamp_ns).slice(11, 19)}</td>
                     <td>{ev.event_type}</td>
                     <td>{ev.step_id ?? "-"}</td>
                     <td style={{ "word-break": "break-all", color: "var(--text-muted)" }}>{JSON.stringify(ev.payload)}</td>
@@ -132,22 +138,23 @@ export function VaultDiffView(props: VaultDiffViewProps) {
               </For>
             </tbody>
           </table>
+          </div>
         </div>
 
         {/* RIGHT COLUMN: RUN & PLAN DIFF CONSOLE */}
-        <div>
+        <div class="vault-col">
           <div class="panel-header" style={{ padding: "6px 0", background: "transparent" }}>
             <span>Run-to-Run Diff (Argv, Env/Secret HMAC, GPU Driver Drift)</span>
           </div>
 
-          <div style={{ display: "flex", gap: "8px", margin: "10px 0" }}>
-            <select value={runA()} onChange={(e) => setRunA(e.currentTarget.value)} style={{ flex: 1 }}>
+          <div class="diff-controls">
+            <select value={runA()} onChange={(e) => setRunA(e.currentTarget.value)}>
               <option value="">Select Base Run (A)…</option>
               <For each={props.runs}>
                 {(r) => <option value={r.run_id}>{r.run_id} · {r.pipeline_name} ({r.status})</option>}
               </For>
             </select>
-            <select value={runB()} onChange={(e) => setRunB(e.currentTarget.value)} style={{ flex: 1 }}>
+            <select value={runB()} onChange={(e) => setRunB(e.currentTarget.value)}>
               <option value="">Select Target Run (B)…</option>
               <For each={props.runs}>
                 {(r) => <option value={r.run_id}>{r.run_id} · {r.pipeline_name} ({r.status})</option>}
@@ -168,6 +175,7 @@ export function VaultDiffView(props: VaultDiffViewProps) {
                   <div class="status-failed">{d().removed_steps.length ? d().removed_steps.join(", ") : "none"}</div>
                 </div>
 
+                <div class="table-wrap">
                 <table class="dense">
                   <thead>
                     <tr>
@@ -204,6 +212,7 @@ export function VaultDiffView(props: VaultDiffViewProps) {
                     </For>
                   </tbody>
                 </table>
+                </div>
               </div>
             )}
           </Show>

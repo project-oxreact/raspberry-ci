@@ -1,9 +1,10 @@
-import { For, Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createSignal, untrack } from "solid-js";
 import { api, formatNsTime, verifyAuditChainInBrowser, type BrowserVerifyResult } from "../api";
 import type { AuditEvent } from "../types";
 
 interface AuditViewProps {
   runId: string | null;
+  onToggleRuns?: () => void;
 }
 
 export function AuditView(props: AuditViewProps) {
@@ -12,20 +13,23 @@ export function AuditView(props: AuditViewProps) {
   const [typeFilter, setTypeFilter] = createSignal("");
   const [verifyRes, setVerifyRes] = createSignal<BrowserVerifyResult | null>(null);
   const [verifying, setVerifying] = createSignal(false);
+  let loadSeq = 0;
 
   const load = async () => {
+    const seq = ++loadSeq;
     const rid = props.runId ?? "all";
     const list = await api.getAudit(rid, {
       actor: actorFilter() || undefined,
       type: typeFilter() || undefined,
     });
+    if (seq !== loadSeq) return;
     setEvents(list);
     setVerifyRes(null);
   };
 
   createEffect(() => {
     void props.runId;
-    void load();
+    untrack(() => void load());
   });
 
   const runBrowserVerify = async () => {
@@ -41,11 +45,14 @@ export function AuditView(props: AuditViewProps) {
   return (
     <div class="workspace">
       <div class="panel-header">
-        <div style={{ display: "flex", "align-items": "center", gap: "10px" }}>
-          <span>Immutable Audit Ledger (SHA-256 Hash Chain + Ed25519)</span>
+        <div class="header-group">
+          <Show when={props.onToggleRuns}>
+            <button class="btn mobile-only" onClick={props.onToggleRuns}>Runs</button>
+          </Show>
+          <span>Immutable Audit Ledger</span>
           <span class="mono" style={{ color: "var(--text)" }}>{props.runId ?? "all"}</span>
         </div>
-        <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+        <div class="header-group">
           <input
             placeholder="Filter actor..."
             value={actorFilter()}
@@ -61,7 +68,7 @@ export function AuditView(props: AuditViewProps) {
           <button class="btn" onClick={load}>Filter</button>
           <Show when={props.runId}>
             <button class="btn btn-primary" onClick={runBrowserVerify} disabled={verifying()}>
-              {verifying() ? "Verifying…" : "Verify Chain (WebCrypto)"}
+              {verifying() ? "Verifying…" : "Verify Chain"}
             </button>
             <a
               href={`/v1/runs/${props.runId}/bundle.intoto.jsonl`}
@@ -76,17 +83,7 @@ export function AuditView(props: AuditViewProps) {
 
       <Show when={verifyRes()}>
         {(res) => (
-          <div
-            class="mono"
-            style={{
-              padding: "8px 12px",
-              "border-bottom": "1px solid var(--border)",
-              background: "var(--elevated)",
-              display: "flex",
-              "justify-content": "space-between",
-              "align-items": "center",
-            }}
-          >
+          <div class="verify-banner mono">
             <div>
               <span class={`badge ${res().valid ? "status-valid" : "status-tampered"}`}>
                 {res().valid ? "CHAIN VERIFIED" : "INTEGRITY FAILURE"}
@@ -100,6 +97,7 @@ export function AuditView(props: AuditViewProps) {
       </Show>
 
       <div class="scroll-body" style={{ padding: 0 }}>
+        <div class="table-wrap">
         <table class="dense mono">
           <thead>
             <tr>
@@ -117,7 +115,7 @@ export function AuditView(props: AuditViewProps) {
               {(ev) => (
                 <tr>
                   <td>#{ev.seq}</td>
-                  <td style={{ color: "var(--text-muted)" }}>{formatNsTime(ev.timestamp_ns)}</td>
+                  <td style={{ color: "var(--text-muted)", "white-space": "nowrap" }}>{formatNsTime(ev.timestamp_ns)}</td>
                   <td>
                     <span>{ev.actor.id}</span>
                     <div style={{ color: "var(--text-muted)", "font-size": "10px" }}>{ev.actor.kind}</div>
@@ -135,6 +133,7 @@ export function AuditView(props: AuditViewProps) {
             </For>
           </tbody>
         </table>
+        </div>
       </div>
     </div>
   );

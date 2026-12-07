@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal, onMount } from "solid-js";
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { api, formatBytes } from "../api";
 import type { GpuSlotLease, RunnerRecord } from "../types";
 
@@ -15,6 +15,8 @@ export function FleetView() {
 
   onMount(() => {
     void load();
+    const timer = setInterval(() => void load(), 5000);
+    onCleanup(() => clearInterval(timer));
   });
 
   const grouped = createMemo(() => {
@@ -74,6 +76,7 @@ export function FleetView() {
             {([targetKey, list]) => (
               <div style={{ "margin-bottom": "18px" }}>
                 <div class="section-title mono">TARGET: {targetKey} ({list.length} node{list.length === 1 ? "" : "s"})</div>
+                <div class="table-wrap">
                 <table class="dense mono">
                   <thead>
                     <tr>
@@ -89,7 +92,7 @@ export function FleetView() {
                   <tbody>
                     <For each={list}>
                       {(r) => {
-                        const rLeases = leases().filter((l) => l.runner_id === r.runner_id);
+                        const rLeases = () => leases().filter((l) => l.runner_id === r.runner_id);
                         return (
                           <tr>
                             <td>
@@ -111,14 +114,14 @@ export function FleetView() {
                               <Show when={r.gpus.length > 0} fallback={<span style={{ color: "var(--text-muted)" }}>CPU-only</span>}>
                                 <For each={r.gpus}>
                                   {(g) => {
-                                    const activeLease = rLeases.find((l) => l.device_id === g.device_id);
+                                    const activeLease = () => rLeases().find((l) => l.device_id === g.device_id);
                                     return (
                                       <div style={{ "margin-bottom": "4px" }}>
                                         <span>{g.model}</span>{" "}
                                         <span style={{ color: "var(--text-muted)" }}>
                                           ({g.driver} · {formatBytes(g.vram_total_bytes)} · {g.supported_apis.join("/")})
                                         </span>{" "}
-                                        <Show when={activeLease}>
+                                        <Show when={activeLease()}>
                                           {(al) => (
                                             <span class="badge status-frontier">
                                               {al().exclusive ? "EXCL" : "SHARED"} {al().step_id}
@@ -145,6 +148,7 @@ export function FleetView() {
                     </For>
                   </tbody>
                 </table>
+                </div>
               </div>
             )}
           </For>

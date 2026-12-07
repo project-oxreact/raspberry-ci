@@ -1,10 +1,11 @@
-import { For, Show, createEffect, createSignal } from "solid-js";
+import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { api, formatBytes, formatNsTime } from "../api";
 import type { LogFrame, StepManifest, StepTrace } from "../types";
 
 interface StepXRayProps {
   runId: string;
   stepId: string | null;
+  stepRefreshKey?: string;
   activeTab: "manifest" | "trace" | "logs" | "cli";
   onTabChange: (tab: "manifest" | "trace" | "logs" | "cli") => void;
   onCopyCli: (cmd: string) => void;
@@ -15,17 +16,36 @@ export function StepXRay(props: StepXRayProps) {
   const [trace, setTrace] = createSignal<StepTrace | null>(null);
   const [logs, setLogs] = createSignal<LogFrame[]>([]);
   const [loading, setLoading] = createSignal(false);
+  let lastTargetKey = "";
 
   createEffect(() => {
     const rid = props.runId;
     const sid = props.stepId;
-    if (!rid || !sid) return;
-    setLoading(true);
+    void props.stepRefreshKey;
+    if (!rid || !sid) {
+      setManifest(null);
+      setTrace(null);
+      setLogs([]);
+      setLoading(false);
+      lastTargetKey = "";
+      return;
+    }
+    const targetKey = `${rid}:${sid}`;
+    const isStepSwitch = targetKey !== lastTargetKey;
+    lastTargetKey = targetKey;
+    if (isStepSwitch) {
+      setLoading(true);
+    }
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
     Promise.all([
       api.getStepManifest(rid, sid).catch(() => null),
       api.getStepTrace(rid, sid).catch(() => null),
       api.getStepLogs(rid, sid).catch(() => []),
     ]).then(([m, t, l]) => {
+      if (cancelled) return;
       setManifest(m);
       setTrace(t);
       setLogs(l);
@@ -131,6 +151,7 @@ export function StepXRay(props: StepXRayProps) {
                   </Show>
 
                   <div class="section-title">Environment Provenance ({m().env_provenance?.length ?? 0})</div>
+                  <div class="table-wrap">
                   <table class="dense mono">
                     <thead>
                       <tr>
@@ -153,6 +174,7 @@ export function StepXRay(props: StepXRayProps) {
                       </For>
                     </tbody>
                   </table>
+                  </div>
 
                   <Show when={m().attestation_signature}>
                     <div class="section-title">Runner Ed25519 Attestation</div>
@@ -215,6 +237,7 @@ export function StepXRay(props: StepXRayProps) {
                   </Show>
 
                   <div class="section-title">State Transition Timeline</div>
+                  <div class="table-wrap">
                   <table class="dense mono">
                     <thead>
                       <tr><th>TIME</th><th>STATE</th><th>EVENT</th></tr>
@@ -236,6 +259,7 @@ export function StepXRay(props: StepXRayProps) {
                       </For>
                     </tbody>
                   </table>
+                  </div>
                 </div>
               )}
             </Show>

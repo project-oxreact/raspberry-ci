@@ -46,9 +46,19 @@ export function App() {
   const [showCrit, setShowCrit] = createSignal(true);
   const [frontierOnly, setFrontierOnly] = createSignal(false);
   const [search, setSearch] = createSignal("");
+  const [sidebarOpen, setSidebarOpen] = createSignal(false);
   const [showSubmitModal, setShowSubmitModal] = createSignal(false);
   const [pipelineDraft, setPipelineDraft] = createSignal(SAMPLE_PIPELINE);
   const [toast, setToast] = createSignal<string | null>(null);
+
+  const selectedStepRefreshKey = createMemo(() => {
+    const snap = snapshot();
+    const sid = selectedStep();
+    if (!snap || !sid) return "";
+    const n = snap.nodes[sid];
+    if (!n) return "";
+    return `${n.state}:${n.attempt}:${n.finished_ns ?? ""}:${n.waiting_reason ?? ""}`;
+  });
 
   let searchInputRef: HTMLInputElement | undefined;
 
@@ -173,7 +183,7 @@ export function App() {
   return (
     <div class="app-shell">
       <header class="topbar">
-        <div style={{ display: "flex", "align-items": "center", gap: "18px", height: "100%" }}>
+        <div class="topbar-left">
           <div class="brand">
             <span class="brand-mark" />
             <span>RASPBERRY CI</span>
@@ -201,10 +211,10 @@ export function App() {
         <div class="topbar-right">
           <input
             ref={searchInputRef}
+            class="topbar-search"
             placeholder="Search runs… (/)"
             value={search()}
             onInput={(e) => setSearch(e.currentTarget.value)}
-            style={{ width: "170px" }}
           />
           <button class="btn btn-primary" onClick={() => setShowSubmitModal(true)}>
             + Run TOML
@@ -216,22 +226,31 @@ export function App() {
       </header>
 
       <div class="main-body">
-        {/* LEFT RUN SELECTOR SIDEBAR (visible on Frontier & Audit views) */}
+        {/* LEFT RUN SELECTOR SIDEBAR (visible on Frontier & Audit views; drawer on <= 900px) */}
         <Show when={view() === "frontier" || view() === "audit"}>
-          <aside class="sidebar">
+          <Show when={sidebarOpen()}>
+            <div class="sidebar-backdrop" onClick={() => setSidebarOpen(false)} />
+          </Show>
+          <aside class={`sidebar ${sidebarOpen() ? "open" : ""}`}>
             <div class="panel-header">
               <span>Runs ({filteredRuns().length})</span>
-              <button class="btn" style={{ padding: "2px 6px" }} onClick={refreshRuns}>↻</button>
+              <div style={{ display: "flex", gap: "4px" }}>
+                <button class="btn" style={{ padding: "2px 6px" }} onClick={refreshRuns}>↻</button>
+                <button class="btn mobile-only" style={{ padding: "2px 6px" }} onClick={() => setSidebarOpen(false)}>×</button>
+              </div>
             </div>
             <div class="run-list">
               <For each={filteredRuns()}>
                 {(run) => (
                   <div
                     class={`run-item ${selectedRunId() === run.run_id ? "selected" : ""}`}
-                    onClick={() => setSelectedRunId(run.run_id)}
+                    onClick={() => {
+                      setSelectedRunId(run.run_id);
+                      setSidebarOpen(false);
+                    }}
                   >
-                    <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center" }}>
-                      <span class="mono" style={{ "font-weight": "600", "font-size": "12px" }}>{run.run_id}</span>
+                    <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "6px" }}>
+                      <span class="mono" style={{ "font-weight": "600", "font-size": "12px", overflow: "hidden", "text-overflow": "ellipsis" }}>{run.run_id}</span>
                       <span class={`badge status-${run.status}`}>{run.status}</span>
                     </div>
                     <div style={{ "font-size": "12px" }}>{run.pipeline_name}</div>
@@ -256,8 +275,13 @@ export function App() {
             <Show
               when={snapshot()}
               fallback={
-                <div style={{ padding: "24px", color: "var(--text-muted)" }} class="mono">
-                  Select a run or submit a <code>pipeline.toml</code> to inspect the live Dynamic Frontier DAG.
+                <div style={{ padding: "16px", color: "var(--text-muted)" }} class="mono">
+                  <button class="btn mobile-only" style={{ "margin-bottom": "12px" }} onClick={() => setSidebarOpen(true)}>
+                    Runs ({filteredRuns().length})
+                  </button>
+                  <div>
+                    Select a run or submit a <code>pipeline.toml</code> to inspect the live Dynamic Frontier DAG.
+                  </div>
                 </div>
               }
             >
@@ -265,13 +289,16 @@ export function App() {
                 <div class="split-deck">
                   <div class="canvas-pane">
                     <div class="panel-header">
-                      <div style={{ display: "flex", "align-items": "center", gap: "10px" }}>
+                      <div class="header-group">
+                        <button class="btn mobile-only" onClick={() => setSidebarOpen(true)}>
+                          Runs
+                        </button>
                         <span class="mono" style={{ color: "var(--text)" }}>{snap().pipeline_name}</span>
                         <span class={`badge status-${snap().status}`}>{snap().status}</span>
                         <span class="mono">frontier={snap().active_frontier.length}</span>
                         <span class="mono">gpu_leases={snap().active_gpu_leases.length}</span>
                       </div>
-                      <div style={{ display: "flex", gap: "6px" }}>
+                      <div class="header-group">
                         <button
                           class={`btn ${viewMode() === "dag" ? "btn-primary" : ""}`}
                           onClick={() => setViewMode("dag")}
@@ -312,6 +339,7 @@ export function App() {
                   <StepXRay
                     runId={snap().run_id}
                     stepId={selectedStep()}
+                    stepRefreshKey={selectedStepRefreshKey()}
                     activeTab={xrayTab()}
                     onTabChange={setXrayTab}
                     onCopyCli={(cmd) => {
@@ -327,7 +355,7 @@ export function App() {
 
         {/* VIEW 2: IMMUTABLE AUDIT LEDGER */}
         <Show when={view() === "audit"}>
-          <AuditView runId={selectedRunId()} />
+          <AuditView runId={selectedRunId()} onToggleRuns={() => setSidebarOpen(true)} />
         </Show>
 
         {/* VIEW 3: 6-TARGET & GPU FLEET MATRIX */}
@@ -342,12 +370,12 @@ export function App() {
       </div>
 
       <footer class="statusbar mono">
-        <div>
+        <div class="statusbar-hints">
           <span class="kbd">j</span>/<span class="kbd">k</span> step · <span class="kbd">/</span> search ·{" "}
           <span class="kbd">f</span> frontier · <span class="kbd">l</span> logs · <span class="kbd">a</span> audit ·{" "}
           <span class="kbd">c</span> copy CLI
         </div>
-        <div>
+        <div class="statusbar-right">
           <Show when={toast()} fallback={<span>LEDGER ED25519: {info()?.ledger_pubkey_hex.slice(0, 16) ?? "…"}…</span>}>
             <span style={{ color: "var(--pass)" }}>{toast()}</span>
           </Show>
