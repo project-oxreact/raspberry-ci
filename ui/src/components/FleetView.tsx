@@ -96,8 +96,21 @@ export function FleetView() {
                         return (
                           <tr>
                             <td>
-                              <div>{r.runner_id}</div>
-                              <div style={{ color: "var(--text-muted)", "font-size": "10px" }}>{r.hostname}</div>
+                              <div style={{ display: "flex", "align-items": "center", gap: "6px" }}>
+                                <span>{r.runner_id}</span>
+                                <Show when={r.labels?.elastic === "true"}>
+                                  <span class="badge status-frontier">ELASTIC</span>
+                                </Show>
+                              </div>
+                              <div style={{ color: "var(--text-muted)", "font-size": "10px" }}>
+                                {r.hostname}
+                                <Show when={r.labels && Object.keys(r.labels).length > 0}>
+                                  {" · "}
+                                  {Object.entries(r.labels ?? {})
+                                    .map(([k, v]) => `${k}=${v}`)
+                                    .join(" ")}
+                                </Show>
+                              </div>
                             </td>
                             <td>
                               <span class={`badge status-${r.status}`}>{r.status}</span>

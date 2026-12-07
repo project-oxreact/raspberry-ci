@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rci_core::cas::CasStore;
 use rci_core::diff::diff_runs;
@@ -22,8 +22,8 @@ use rci_proto::webhooks::parse_webhook;
 use rci_proto::{
     CreateRunRequest, CreateRunResponse, EmitSubgraphRequest, FleetActionRequest,
     RotateMasterKeyRequest, RunnerEnrollRequest, RunnerEnrollResponse, RunnerHeartbeatRequest,
-    RunnerLogBatch, RunnerPollResponse, RunnerStepEventReport, ServerInfoResponse,
-    SetSecretRequest,
+    RunnerInterruptNotice, RunnerLogBatch, RunnerPollResponse, RunnerStepEventReport,
+    ServerInfoResponse, SetSecretRequest,
 };
 use serde::Deserialize;
 use tower_http::cors::CorsLayer;
@@ -59,6 +59,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         // 6-Target & GPU Fleet Console
         .route("/v1/fleet/runners", get(list_fleet))
         .route("/v1/fleet/tokens", post(create_enrollment_token))
+        .route("/v1/fleet/runners/{id}", delete(remove_runner))
         .route("/v1/fleet/runners/{id}/cordon", post(cordon_runner))
         .route("/v1/fleet/runners/{id}/drain", post(drain_runner))
         .route("/v1/fleet/runners/{id}/uncordon", post(uncordon_runner))
@@ -67,6 +68,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         .route("/v1/broker/heartbeat", post(broker_heartbeat))
         .route("/v1/broker/events", post(broker_events))
         .route("/v1/broker/logs", post(broker_logs))
+        .route("/v1/broker/interrupt", post(broker_interrupt))
         // Git Forge Webhooks
         .route("/v1/webhooks/{forge}", post(handle_webhook))
         // CAS & Admin Backup
@@ -676,6 +678,32 @@ async fn uncordon_runner(
     }
 }
 
+async fn remove_runner(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Ok(runners) = state.store.list_runners()
+        && let Some(existing) = runners.iter().find(|r| r.runner_id == id)
+        && existing.status == RunnerStatus::Online
+        && existing.active_steps > 0
+    {
+        return err_response(
+            StatusCode::CONFLICT,
+            format!("runner `{id}` is online with active steps; cordon/drain first"),
+        );
+    }
+    match state.remove_runner_audited(
+        &id,
+        ActorKind::Operator,
+        "operator",
+        Some("removed via fleet API".to_string()),
+    ) {
+        Ok(true) => Json(serde_json::json!({ "removed": true, "runner_id": id })).into_response(),
+        Ok(false) => err_response(StatusCode::NOT_FOUND, format!("runner `{id}` not found")),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 // --- Runner Broker Endpoints ---
 
 async fn broker_enroll(
@@ -734,31 +762,40 @@ async fn broker_heartbeat(
     State(state): State<Arc<ServerState>>,
     Json(mut req): Json<RunnerHeartbeatRequest>,
 ) -> Response {
-    // Preserve operator cordon/drain status if runner already registered
-    if let Ok(existing) = state.store.list_runners() {
-        if let Some(prev) = existing.iter().find(|r| r.runner_id == req.runner.runner_id) {
-            if matches!(prev.status, RunnerStatus::Cordoned | RunnerStatus::Draining) {
-                req.runner.status = prev.status;
-            }
-        }
-    }
+    let now = now_ns();
+    req.runner.last_heartbeat_ns = now;
+
+    // Atomically preserve operator cordon/drain admin status even across Offline reaps,
+    // and audit recovery if a previously offline runner resumes heartbeats.
     let runner_id = req.runner.runner_id.clone();
-    if let Err(e) = state.store.upsert_runner(&req.runner) {
-        return err_response(StatusCode::INTERNAL_SERVER_ERROR, e);
+    let recovered_from_offline = match state.store.record_runner_heartbeat(&mut req.runner) {
+        Ok(recovered) => recovered,
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    if recovered_from_offline {
+        let _ = state.store.append_audit_event(
+            &state.signer,
+            "_system",
+            None,
+            "FleetRunnerStatusChanged",
+            now,
+            Actor {
+                kind: ActorKind::Runner,
+                id: runner_id.clone(),
+                cert_fingerprint: Some(req.runner.cert_fingerprint.clone()),
+            },
+            serde_json::json!({
+                "runner_id": runner_id,
+                "status": req.runner.status,
+                "reason": "heartbeat resumed",
+            }),
+        );
     }
     let _ = state.tick_frontiers();
 
     let mut broker = state.broker.lock().unwrap();
-    let dispatches = broker
-        .pending_dispatches
-        .remove(&runner_id)
-        .map(|q| q.into_iter().collect())
-        .unwrap_or_default();
-    let stop_steps = broker
-        .pending_stops
-        .remove(&runner_id)
-        .map(|q| q.into_iter().collect())
-        .unwrap_or_default();
+    let (dispatches, stop_steps) =
+        broker.drain_for_heartbeat(&runner_id, req.runner.active_steps);
 
     Json(RunnerPollResponse {
         dispatches,
@@ -789,6 +826,16 @@ async fn broker_logs(
         }
     }
     StatusCode::NO_CONTENT.into_response()
+}
+
+async fn broker_interrupt(
+    State(state): State<Arc<ServerState>>,
+    Json(notice): Json<RunnerInterruptNotice>,
+) -> Response {
+    match state.handle_runner_interrupt(notice) {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 // --- Git Forge Webhooks ---
@@ -889,5 +936,435 @@ fn serve_asset_inner(path: &str) -> Response {
             "<!doctype html><html><body style='background:#0B0D0F;color:#E5E7EB;font-family:monospace;padding:24px'><h1>Raspberry CI (rci-server)</h1><p>API online at <code>/v1/info</code>. Build <code>ui/</code> to embed the full operator console.</p></body></html>",
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use rci_core::gpu::RunnerRecord;
+    use rci_core::pipeline::TargetTuple;
+    use tower::ServiceExt;
+
+    fn sample_runner(id: &str, last_hb_ns: u64) -> RunnerRecord {
+        RunnerRecord {
+            runner_id: id.to_string(),
+            hostname: id.to_string(),
+            target: TargetTuple {
+                os: "linux".to_string(),
+                arch: "x86_64".to_string(),
+            },
+            cert_fingerprint: "sha256:test".to_string(),
+            pubkey_hex: "00".repeat(32),
+            supervision_driver: "cgroups-v2".to_string(),
+            workspace_fs: "ext4".to_string(),
+            cpu_cores: 8,
+            memory_total_bytes: 16 << 30,
+            memory_used_bytes: 1 << 30,
+            load_avg_1m: 0.1,
+            max_concurrent_steps: 1,
+            active_steps: 0,
+            gpus: vec![],
+            status: RunnerStatus::Online,
+            admin_status: None,
+            last_heartbeat_ns: last_hb_ns,
+            labels: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_cordon_survives_reap_and_heartbeat_return() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let app = build_router(state.clone());
+
+        let t0 = 1_000_000_000_000u64;
+        let rid = "rn_linux_x86_64_http1";
+        let r = sample_runner(rid, t0);
+        state.store.upsert_runner(&r).unwrap();
+
+        // 1. Operator cordons runner via HTTP route
+        let cordon_req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/fleet/runners/{rid}/cordon"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&FleetActionRequest {
+                    reason: Some("maintenance".to_string()),
+                    actor: Some("operator".to_string()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let cordon_resp = app.clone().oneshot(cordon_req).await.unwrap();
+        assert_eq!(cordon_resp.status(), StatusCode::OK);
+
+        // 2. Runner misses heartbeats and is reaped to Offline
+        let timeout_ns = 300 * 1_000_000_000;
+        let reaped = state
+            .reap_stale_runners(t0 + timeout_ns + 1_000_000_000, timeout_ns)
+            .unwrap();
+        assert_eq!(reaped, vec![rid.to_string()]);
+
+        // 3. Runner reconnects and self-reports Online via HTTP /v1/broker/heartbeat
+        let hb_req = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: sample_runner(rid, now_ns()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let hb_resp = app.clone().oneshot(hb_req).await.unwrap();
+        assert_eq!(hb_resp.status(), StatusCode::OK);
+
+        // Runner MUST remain Cordoned (admin_status restored), not silently Online!
+        let stored = state
+            .store
+            .list_runners()
+            .unwrap()
+            .into_iter()
+            .find(|x| x.runner_id == rid)
+            .unwrap();
+        assert_eq!(stored.status, RunnerStatus::Cordoned);
+        assert_eq!(stored.admin_status, Some(RunnerStatus::Cordoned));
+    }
+
+    #[tokio::test]
+    async fn http_delete_pinned_runner_restarts_affinity_group_on_healthy_runner() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let app = build_router(state.clone());
+
+        let now = now_ns();
+        let r1 = sample_runner("rn_linux_x86_64_a", now);
+        state.store.upsert_runner(&r1).unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "delete-pin"
+            schema_version = 1
+            [step.a]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.b]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.b.dependencies]
+            requires = ["a"]
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        // Start & finish step `a` via HTTP /v1/broker/events, then cordon & finish so active_steps==0
+        for ev in [
+            rci_core::frontier::NodeEvent::Started,
+            rci_core::frontier::NodeEvent::Succeeded {
+                exit_code: 0,
+                duration_ms: 1,
+            },
+        ] {
+            let ev_req = Request::builder()
+                .method("POST")
+                .uri("/v1/broker/events")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&RunnerStepEventReport {
+                        runner_id: "rn_linux_x86_64_a".to_string(),
+                        cert_fingerprint: "sha256:test".to_string(),
+                        run_id: run_id.clone(),
+                        step_id: "a".to_string(),
+                        attempt: 1,
+                        event: ev,
+                        manifest: None,
+                        gpu_binding: None,
+                        emitted_subgraph_toml: None,
+                        signature: String::new(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap();
+            let resp = app.clone().oneshot(ev_req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Bring runner B online, then DELETE runner A via HTTP
+        let r2 = sample_runner("rn_linux_x86_64_b", now);
+        state.store.upsert_runner(&r2).unwrap();
+        // Simulate runner A reporting active_steps = 0 (e.g. offline/cordoned idle)
+        state
+            .store
+            .update_runner_status("rn_linux_x86_64_a", RunnerStatus::Offline)
+            .unwrap();
+
+        let del_req = Request::builder()
+            .method("DELETE")
+            .uri("/v1/fleet/runners/rn_linux_x86_64_a")
+            .body(Body::empty())
+            .unwrap();
+        let del_resp = app.clone().oneshot(del_req).await.unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+
+        let snap = state.store.get_run_snapshot(&run_id).unwrap();
+        assert_eq!(
+            snap.affinity_pins.get("linux/x86_64").map(String::as_str),
+            Some("rn_linux_x86_64_b")
+        );
+        assert_eq!(snap.nodes["a"].state, rci_core::frontier::NodeState::Dispatched);
+        assert_eq!(
+            snap.nodes["a"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_b")
+        );
+    }
+
+    #[tokio::test]
+    async fn http_false_reap_cancels_old_attempt_on_reconnect_and_redispatches_new_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let app = build_router(state.clone());
+
+        let t0 = 1_000_000_000_000u64;
+        let timeout_ns = 300 * 1_000_000_000u64;
+        let rid = "rn_linux_x86_64_flaky";
+        state.store.upsert_runner(&sample_runner(rid, t0)).unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "false-reap"
+            schema_version = 1
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "build"]
+            retries = 1
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        // Runner starts attempt 1
+        let start_req = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/events")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerStepEventReport {
+                    runner_id: rid.to_string(),
+                    cert_fingerprint: "sha256:test".to_string(),
+                    run_id: run_id.clone(),
+                    step_id: "build".to_string(),
+                    attempt: 1,
+                    event: rci_core::frontier::NodeEvent::Started,
+                    manifest: None,
+                    gpu_binding: None,
+                    emitted_subgraph_toml: None,
+                    signature: String::new(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(start_req).await.unwrap().status(), StatusCode::OK);
+
+        // Temporary partition -> server reaps runner, queues targeted cancel for attempt 1,
+        // and re-admits `build` to Frontier (since retries = 1).
+        state
+            .reap_stale_runners(t0 + timeout_ns + 1_000_000_000, timeout_ns)
+            .unwrap();
+
+        // Heartbeat #1 on reconnect while attempt 1 is still active (`active_steps = 1`):
+        // server MUST deliver ONLY the stop for attempt 1 and hold attempt 2 so old runners
+        // (which key their stop map by `(run_id, step_id)`) cannot kill attempt 2 when attempt 1 exits.
+        let mut runner_busy = sample_runner(rid, now_ns());
+        runner_busy.active_steps = 1;
+        let hb_req = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: runner_busy.clone(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let hb_resp = app.clone().oneshot(hb_req).await.unwrap();
+        assert_eq!(hb_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(hb_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let poll1: RunnerPollResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(poll1.stop_steps.len(), 1);
+        assert_eq!(poll1.stop_steps[0].step_id, "build");
+        assert_eq!(poll1.stop_steps[0].attempt, Some(1));
+        assert!(poll1.dispatches.is_empty());
+
+        // Heartbeat #2 while attempt 1 is still shutting down (`active_steps = 1`):
+        // attempt 2 stays held until attempt 1 reports terminal.
+        let hb_req2 = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: runner_busy,
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let hb_resp2 = app.clone().oneshot(hb_req2).await.unwrap();
+        let body2 = axum::body::to_bytes(hb_resp2.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let poll2: RunnerPollResponse = serde_json::from_slice(&body2).unwrap();
+        assert!(poll2.stop_steps.is_empty());
+        assert!(poll2.dispatches.is_empty());
+
+        // Old attempt 1 finishes teardown and reports Failed (ignored by DAG, clears cancel hold)
+        let fail_req = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/events")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerStepEventReport {
+                    runner_id: rid.to_string(),
+                    cert_fingerprint: "fp".to_string(),
+                    run_id: run_id.clone(),
+                    step_id: "build".to_string(),
+                    attempt: 1,
+                    event: rci_core::frontier::NodeEvent::Failed {
+                        exit_code: Some(143),
+                        reason: "cancelled".to_string(),
+                        duration_ms: 50,
+                    },
+                    manifest: None,
+                    gpu_binding: None,
+                    emitted_subgraph_toml: None,
+                    signature: "sig".to_string(),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(fail_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Heartbeat #3 after attempt 1 exited: attempt 2 is now released cleanly
+        let hb_req3 = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: sample_runner(rid, now_ns()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let hb_resp3 = app.clone().oneshot(hb_req3).await.unwrap();
+        let body3 = axum::body::to_bytes(hb_resp3.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let poll3: RunnerPollResponse = serde_json::from_slice(&body3).unwrap();
+        assert!(poll3.stop_steps.is_empty());
+        assert_eq!(poll3.dispatches.len(), 1);
+        assert_eq!(poll3.dispatches[0].step_id, "build");
+        assert_eq!(poll3.dispatches[0].attempt, 2);
+    }
+
+    #[tokio::test]
+    async fn http_restarted_runner_releases_held_dispatch_on_next_idle_heartbeat() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let app = build_router(state.clone());
+        let t0 = now_ns();
+        let rid = "rn_linux_x86_64_restarted";
+        state
+            .store
+            .upsert_runner(&sample_runner(rid, t0))
+            .unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "restart-fallback"
+            schema_version = 1
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            retries = 1
+            exec = ["true"]
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        state.broker.lock().unwrap().pending_dispatches.clear();
+        state
+            .handle_runner_event(RunnerStepEventReport {
+                runner_id: rid.to_string(),
+                cert_fingerprint: "fp".to_string(),
+                run_id,
+                step_id: "build".to_string(),
+                attempt: 1,
+                event: rci_core::frontier::NodeEvent::Started,
+                manifest: None,
+                gpu_binding: None,
+                emitted_subgraph_toml: None,
+                signature: "sig".to_string(),
+            })
+            .unwrap();
+
+        let timeout_ns = 60_000_000_000u64;
+        state
+            .reap_stale_runners(t0 + timeout_ns + 1_000_000_000, timeout_ns)
+            .unwrap();
+
+        // Runner crashed & restarted (so it never sends Failed for attempt 1, reports active_steps = 0):
+        // Heartbeat #1 still separates stop from dispatch so stop + dispatch never share a poll reply.
+        let hb1 = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: sample_runner(rid, now_ns()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let poll1: RunnerPollResponse = serde_json::from_slice(
+            &axum::body::to_bytes(app.clone().oneshot(hb1).await.unwrap().into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(poll1.stop_steps.len(), 1);
+        assert!(poll1.dispatches.is_empty());
+
+        // Heartbeat #2 with active_steps == 0 sees stop was already delivered -> releases attempt 2.
+        let hb2 = Request::builder()
+            .method("POST")
+            .uri("/v1/broker/heartbeat")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&RunnerHeartbeatRequest {
+                    runner: sample_runner(rid, now_ns()),
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        let poll2: RunnerPollResponse = serde_json::from_slice(
+            &axum::body::to_bytes(app.clone().oneshot(hb2).await.unwrap().into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(poll2.stop_steps.is_empty());
+        assert_eq!(poll2.dispatches.len(), 1);
+        assert_eq!(poll2.dispatches[0].step_id, "build");
+        assert_eq!(poll2.dispatches[0].attempt, 2);
     }
 }

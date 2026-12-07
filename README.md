@@ -237,6 +237,36 @@ A full self-hosted deployment stores all state under a single directory (`--data
 
 ---
 
+## Elastic AWS Overflow Capacity (Optional)
+
+When jobs queue up and your on-prem runners are busy, `rci-server` can optionally launch temporary **EC2 Spot** runners (`linux/x86_64` and `linux/aarch64` Graviton in `eu-north-1`) and terminate them once the queue drains. AWS is strictly overflow: the scheduler always prefers online on-prem runners over elastic ones, and the feature is **off by default**.
+
+### Built-In Cost & Safety Guards
+- **Spot only, hard cap of 2 instances & 32 vCPU budget** across all targets (`max_instances = 2`, `max_vcpus = 32`, configurable and enforced in code, counting in-flight launches). Spot quota and capacity errors back off cleanly without crashing.
+- **Run-level runner affinity:** Steps for the same target within a run automatically pin to one runner (override with `affinity = "<key>"` or opt out with `affinity = "none"`), preventing multi-step tracks from splitting across machines. If a pinned runner is lost, the group restarts from its root steps elsewhere.
+- **2-minute scale-up grace period** so brief bursts absorbed by on-prem runners never launch instances (steps waiting on an online pinned runner are not counted as unmet demand).
+- **10-minute idle scale-down** (cordon first, re-verify idle, terminate via EC2, remove ephemeral runner from fleet).
+- **Anti-leak backstops:** startup reconciliation against `rci:managed=true` tags, 15-minute launch timeout, 6-hour max lifetime, `InstanceInitiatedShutdownBehavior=terminate`, an independent on-instance systemd watchdog if the control plane goes offline, and an AWS Budgets monthly alert.
+- **IMDSv2 Spot interruption handling:** elastic runners poll `spot/instance-action` and rebalance recommendations; on interruption, the server cordons the runner and restarts the affected group elsewhere.
+
+### Enabling Elastic Overflow
+1. **Tailscale:** create an ACL tag (e.g. `tag:rci-elastic`) restricted to reaching your `rci-server` port, and mint a reusable, ephemeral, pre-authorized auth key with that tag.
+2. **AWS project (`eu-north-1`):** deploy [deploy/aws/elastic-runners.yaml](deploy/aws/elastic-runners.yaml) (creates the two launch templates, egress-only security group, least-privilege instance role/profile, empty Secrets Manager secret, control-plane IAM policy, and AWS Budgets alert).
+3. **Secret value & credentials:** store your Tailscale auth key in the stack's Secrets Manager secret, and configure out-of-AWS credentials for `rci-server` (IAM Roles Anywhere recommended, or a dedicated IAM user) with only the stack's `ControlPlanePolicy`.
+4. **Build and run `rci-server` with the optional `aws-ec2` feature** (default builds stay lean on a Raspberry Pi):
+   ```bash
+   cargo build -p rci-server --release --features aws-ec2
+   cp deploy/aws/elastic.example.toml /path/to/elastic.toml
+   # Edit elastic.toml: set enabled = true, server_url, and launch_template_id outputs
+   ./target/release/rci-server --data-dir ./.rci-data serve \
+     --bind 0.0.0.0:8443 \
+     --elastic-config /path/to/elastic.toml
+   ```
+
+See [deploy/aws/README.md](deploy/aws/README.md) for the full setup guide, enrollment token trade-offs, credential options, and Phase 2 baked AMI design.
+
+---
+
 ## License
 
 Licensed under the **BSD 3-Clause License**. See [LICENSE](LICENSE) for details.

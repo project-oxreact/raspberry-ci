@@ -71,6 +71,10 @@ pub struct StepSpec {
     pub kind: StepKind,
     #[serde(default)]
     pub target: Option<TargetTuple>,
+    /// Optional run-level runner affinity key. Defaults to the step's target (`os/arch`) so all steps
+    /// for a target in one run execute on the same runner. Set `"none"` to opt out and spread freely.
+    #[serde(default)]
+    pub affinity: Option<String>,
     #[serde(default)]
     pub exec: Vec<String>,
     #[serde(default)]
@@ -101,6 +105,20 @@ pub struct StepSpec {
     pub dependencies: DependencySpec,
     #[serde(default)]
     pub cache: Option<CacheSpec>,
+}
+
+impl StepSpec {
+    /// Resolves the effective run-level affinity key for this step.
+    /// - `affinity = "none"` opts out (`None`), letting the step spread across any matching runner.
+    /// - `affinity = "<key>"` pins steps sharing `<key>` within a run to the same runner.
+    /// - Otherwise defaults to `target.display_key()` (e.g. `"linux/x86_64"`).
+    pub fn effective_affinity_key(&self) -> Option<String> {
+        match self.affinity.as_deref().map(str::trim) {
+            Some(v) if v.eq_ignore_ascii_case("none") => None,
+            Some(v) if !v.is_empty() => Some(v.to_string()),
+            _ => self.target.as_ref().map(TargetTuple::display_key),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +308,7 @@ impl PipelineSpec {
                 StepSpec {
                     kind: StepKind::System,
                     target: None,
+                    affinity: None,
                     exec: vec!["sys.checkout".to_string()],
                     shell: None,
                     script: None,
@@ -312,6 +331,7 @@ impl PipelineSpec {
         for (name, step) in &spec.steps {
             validate_step(name, step)?;
         }
+        validate_affinity_groups(&spec.steps)?;
 
         let digest = sha256_hex(raw.as_bytes());
         Ok((spec, format!("sha256:{digest}")))
@@ -325,9 +345,34 @@ impl SubgraphSpec {
         for (name, step) in &spec.steps {
             validate_step(name, step)?;
         }
+        validate_affinity_groups(&spec.steps)?;
         let digest = sha256_hex(raw.as_bytes());
         Ok((spec, format!("sha256:{digest}")))
     }
+}
+
+pub fn validate_affinity_groups(steps: &BTreeMap<String, StepSpec>) -> Result<()> {
+    let mut group_targets: BTreeMap<String, (String, TargetTuple)> = BTreeMap::new();
+    for (name, step) in steps {
+        let Some(key) = step.effective_affinity_key() else {
+            continue;
+        };
+        let Some(target) = &step.target else {
+            continue;
+        };
+        if let Some((first_step, first_target)) = group_targets.get(&key) {
+            if first_target != target {
+                return Err(RciError::PipelineValidation(format!(
+                    "affinity group `{key}` spans multiple targets: step `{first_step}` targets `{}` while step `{name}` targets `{}`",
+                    first_target.display_key(),
+                    target.display_key()
+                )));
+            }
+        } else {
+            group_targets.insert(key, (name.clone(), target.clone()));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_step(name: &str, step: &StepSpec) -> Result<()> {

@@ -79,6 +79,9 @@ pub enum NodeEvent {
     RunnerLost {
         reason: String,
     },
+    Preempted {
+        reason: String,
+    },
     Ready,
     MilestoneReached {
         name: String,
@@ -130,6 +133,10 @@ pub struct RunNode {
     pub est_duration_ms: u64,
     pub fifo_seq: u64,
     pub attempt: u32,
+    #[serde(default)]
+    pub infra_requeues: u32,
+    #[serde(default)]
+    pub generation: u32,
     pub waiting_reason: Option<String>,
     pub assigned_runner: Option<String>,
     pub assigned_gpus: Vec<String>,
@@ -175,6 +182,8 @@ pub enum SchedulerAction {
     CancelStep {
         step_id: NodeId,
         runner_id: Option<String>,
+        #[serde(default)]
+        attempt: Option<u32>,
         reason: String,
     },
 }
@@ -204,6 +213,8 @@ pub struct FrontierSnapshot {
     pub nodes: BTreeMap<NodeId, RunNode>,
     pub edges: Vec<Edge>,
     pub active_gpu_leases: Vec<GpuSlotLease>,
+    #[serde(default)]
+    pub affinity_pins: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +272,8 @@ pub struct RunGraph {
     group_members: BTreeMap<String, Vec<NodeId>>,
     supervision_state: BTreeMap<String, SupervisionTracker>,
     pub active_leases: Vec<GpuSlotLease>,
+    #[serde(default)]
+    pub affinity_pins: BTreeMap<String, String>,
     next_fifo_seq: u64,
 }
 
@@ -298,6 +311,8 @@ impl RunGraph {
                     est_duration_ms: est,
                     fifo_seq: 0,
                     attempt: 0,
+                    infra_requeues: 0,
+                    generation: 0,
                     waiting_reason: None,
                     assigned_runner: None,
                     assigned_gpus: vec![],
@@ -336,6 +351,7 @@ impl RunGraph {
             group_members,
             supervision_state: BTreeMap::new(),
             active_leases: vec![],
+            affinity_pins: BTreeMap::new(),
             next_fifo_seq: 1,
         };
 
@@ -401,25 +417,39 @@ impl RunGraph {
     ) {
         let seq = self.next_fifo_seq;
         self.next_fifo_seq += 1;
-        if let Some(node) = self.nodes.get_mut(node_id) {
-            if node.state == NodeState::Pending || node.state == NodeState::Dispatched || node.state == NodeState::Failed {
-                node.state = NodeState::Frontier;
-                node.fifo_seq = seq;
-                node.entered_frontier_ns = Some(now_ns);
-                node.waiting_reason = None;
-                node.trace.push(TraceEntry {
-                    timestamp_ns: now_ns,
-                    state: NodeState::Frontier,
-                    summary: "Entered Active Frontier".to_string(),
-                    detail: Some(reason.to_string()),
-                });
-                decisions.push(SchedulerDecision {
-                    step_id: Some(node_id.to_string()),
-                    decision_type: "sys.scheduler.frontier_admit".to_string(),
-                    reason: reason.to_string(),
-                    timestamp_ns: now_ns,
-                });
+        if let Some(node) = self.nodes.get_mut(node_id)
+            && node.unresolved_count == 0
+            && matches!(
+                node.state,
+                NodeState::Pending
+                    | NodeState::Dispatched
+                    | NodeState::Running
+                    | NodeState::Ready
+                    | NodeState::Stopping
+                    | NodeState::Failed
+            )
+        {
+            if node.state != NodeState::Pending {
+                node.generation = node.generation.saturating_add(1);
             }
+            node.state = NodeState::Frontier;
+            node.fifo_seq = seq;
+            node.entered_frontier_ns = Some(now_ns);
+            node.waiting_reason = None;
+            node.assigned_runner = None;
+            node.assigned_gpus.clear();
+            node.trace.push(TraceEntry {
+                timestamp_ns: now_ns,
+                state: NodeState::Frontier,
+                summary: "Entered Active Frontier".to_string(),
+                detail: Some(reason.to_string()),
+            });
+            decisions.push(SchedulerDecision {
+                step_id: Some(node_id.to_string()),
+                decision_type: "sys.scheduler.frontier_admit".to_string(),
+                reason: reason.to_string(),
+                timestamp_ns: now_ns,
+            });
         }
     }
 
@@ -452,22 +482,75 @@ impl RunGraph {
     ) -> FrontierOutcome {
         let mut actions = Vec::new();
         let mut decisions = Vec::new();
+
+        // Detect pinned runners that disappeared or were cordoned/draining with no running steps
+        // in their pinned group, and restart those groups before attempting dispatch.
+        self.reconcile_unavailable_pins(runners, now_ns, &mut actions, &mut decisions);
+
         let frontier_order = self.ordered_frontier();
 
         for step_id in frontier_order {
-            let (target, resources) = match self.nodes.get(&step_id) {
-                Some(n) if n.state == NodeState::Frontier => {
-                    (n.spec.target.clone(), n.spec.resources.clone())
-                }
+            let (target, resources, affinity_key) = match self.nodes.get(&step_id) {
+                Some(n) if n.state == NodeState::Frontier => (
+                    n.spec.target.clone(),
+                    n.spec.resources.clone(),
+                    n.spec.effective_affinity_key(),
+                ),
                 _ => continue,
             };
 
-            match GpuSlotMatcher::match_step(target.as_ref(), &resources, runners, &self.active_leases)
+            let pinned_runner = affinity_key
+                .as_deref()
+                .and_then(|k| self.affinity_pins.get(k).map(String::as_str));
+
+            let (effective_target, group_gpu_reqs) = if pinned_runner.is_none()
+                && let Some(key) = affinity_key.as_deref()
             {
+                let mut g_target = target.clone();
+                let mut g_reqs = Vec::new();
+                for n in self.nodes.values() {
+                    if n.state.is_terminal() {
+                        continue;
+                    }
+                    if n.spec.effective_affinity_key().as_deref() == Some(key) {
+                        if g_target.is_none() && n.spec.target.is_some() {
+                            g_target = n.spec.target.clone();
+                        }
+                        if n.spec.resources.gpu > 0 {
+                            g_reqs.push(n.spec.resources.clone());
+                        }
+                    }
+                }
+                (g_target, g_reqs)
+            } else {
+                (target.clone(), Vec::new())
+            };
+
+            match GpuSlotMatcher::match_step_with_affinity(
+                effective_target.as_ref(),
+                &resources,
+                runners,
+                &self.active_leases,
+                pinned_runner,
+                &group_gpu_reqs,
+            ) {
                 SlotMatchResult::Matched {
                     runner_id,
                     gpu_device_ids,
                 } => {
+                    if let Some(key) = affinity_key
+                        && !self.affinity_pins.contains_key(&key)
+                    {
+                        self.affinity_pins.insert(key.clone(), runner_id.clone());
+                        decisions.push(SchedulerDecision {
+                            step_id: Some(step_id.clone()),
+                            decision_type: "sys.scheduler.affinity_pin".to_string(),
+                            reason: format!(
+                                "Pinned affinity group `{key}` to runner {runner_id}"
+                            ),
+                            timestamp_ns: now_ns,
+                        });
+                    }
                     // Reserve runner slot and GPU slot leases
                     if let Some(runner) = runners.iter_mut().find(|r| r.runner_id == runner_id) {
                         runner.active_steps = runner.active_steps.saturating_add(1);
@@ -485,6 +568,7 @@ impl RunGraph {
                     let attempt = if let Some(node) = self.nodes.get_mut(&step_id) {
                         node.state = NodeState::Dispatched;
                         node.attempt += 1;
+                        node.generation = node.generation.saturating_add(1);
                         node.waiting_reason = None;
                         node.assigned_runner = Some(runner_id.clone());
                         node.assigned_gpus = gpu_device_ids.clone();
@@ -540,8 +624,32 @@ impl RunGraph {
                         }
                     }
                 }
+                SlotMatchResult::Incompatible { reason } => {
+                    if let Some(node) = self.nodes.get_mut(&step_id) {
+                        node.state = NodeState::Failed;
+                        node.finished_ns = Some(now_ns);
+                        node.waiting_reason = None;
+                        node.failure_reason = Some(reason.clone());
+                        node.trace.push(TraceEntry {
+                            timestamp_ns: now_ns,
+                            state: NodeState::Failed,
+                            summary: format!("Failed: incompatible pinned runner ({reason})"),
+                            detail: None,
+                        });
+                    }
+                    decisions.push(SchedulerDecision {
+                        step_id: Some(step_id.clone()),
+                        decision_type: "sys.scheduler.incompatible_pin".to_string(),
+                        reason: reason.clone(),
+                        timestamp_ns: now_ns,
+                    });
+                    self.relax_terminal_failure_edges(&step_id, &reason, now_ns, &mut decisions);
+                    self.evaluate_service_teardowns(now_ns, &mut actions, &mut decisions);
+                }
             }
         }
+
+        self.cleanup_finished_pins();
 
         FrontierOutcome { actions, decisions }
     }
@@ -561,8 +669,12 @@ impl RunGraph {
             return Err(RciError::UnknownStep(node_id.to_string()));
         }
 
-        // 1. Update node state and release held leases on terminal or runner loss
-        let should_release_leases = event.is_terminal() || matches!(event, NodeEvent::RunnerLost { .. });
+        // 1. Update node state and release held leases on terminal, runner loss, or Spot preemption
+        let should_release_leases = event.is_terminal()
+            || matches!(
+                event,
+                NodeEvent::RunnerLost { .. } | NodeEvent::Preempted { .. }
+            );
         if should_release_leases {
             self.release_resource_leases(node_id, runners, now_ns, &mut decisions);
         }
@@ -592,11 +704,40 @@ impl RunGraph {
                 });
             }
             NodeEvent::RunnerLost { reason } => {
-                let can_retry = {
+                let (prev_state, is_service, effective_attempts, max_retries) = {
                     let node = self.nodes.get(node_id).unwrap();
-                    node.attempt <= node.spec.retries
+                    (
+                        node.state,
+                        node.is_service(),
+                        node.attempt.saturating_sub(node.infra_requeues),
+                        node.spec.retries,
+                    )
                 };
-                if can_retry {
+                if is_service && prev_state == NodeState::Stopping {
+                    let node = self.nodes.get_mut(node_id).unwrap();
+                    node.state = NodeState::Succeeded;
+                    node.exit_code = Some(0);
+                    node.finished_ns = Some(now_ns);
+                    node.trace.push(TraceEntry {
+                        timestamp_ns: now_ns,
+                        state: NodeState::Succeeded,
+                        summary: format!(
+                            "Service teardown completed (runner lost while stopping: {reason})"
+                        ),
+                        detail: None,
+                    });
+                    became_terminal = true;
+                } else if prev_state == NodeState::Dispatched {
+                    // Step never started on the dead runner: re-queue without burning user retries.
+                    self.nodes.get_mut(node_id).unwrap().infra_requeues += 1;
+                    self.admit_to_frontier(
+                        node_id,
+                        now_ns,
+                        &format!("runner lost before step started ({reason}); re-queued"),
+                        &mut decisions,
+                    );
+                    requeued_for_retry = true;
+                } else if effective_attempts <= max_retries {
                     self.admit_to_frontier(
                         node_id,
                         now_ns,
@@ -613,6 +754,54 @@ impl RunGraph {
                         timestamp_ns: now_ns,
                         state: NodeState::Failed,
                         summary: format!("Failed after runner lost: {reason}"),
+                        detail: None,
+                    });
+                    became_terminal = true;
+                }
+            }
+            NodeEvent::Preempted { reason } => {
+                const MAX_PREEMPTIONS: u32 = 3;
+                let (prev_state, is_service, can_requeue) = {
+                    let node = self.nodes.get(node_id).unwrap();
+                    (
+                        node.state,
+                        node.is_service(),
+                        node.infra_requeues < MAX_PREEMPTIONS,
+                    )
+                };
+                if is_service && prev_state == NodeState::Stopping {
+                    let node = self.nodes.get_mut(node_id).unwrap();
+                    node.state = NodeState::Succeeded;
+                    node.exit_code = Some(0);
+                    node.finished_ns = Some(now_ns);
+                    node.trace.push(TraceEntry {
+                        timestamp_ns: now_ns,
+                        state: NodeState::Succeeded,
+                        summary: format!(
+                            "Service teardown completed (runner preempted while stopping: {reason})"
+                        ),
+                        detail: None,
+                    });
+                    became_terminal = true;
+                } else if can_requeue {
+                    self.nodes.get_mut(node_id).unwrap().infra_requeues += 1;
+                    self.admit_to_frontier(
+                        node_id,
+                        now_ns,
+                        &format!("preempted ({reason}); re-queued elsewhere"),
+                        &mut decisions,
+                    );
+                    requeued_for_retry = true;
+                } else {
+                    let node = self.nodes.get_mut(node_id).unwrap();
+                    node.state = NodeState::Failed;
+                    node.finished_ns = Some(now_ns);
+                    node.failure_reason =
+                        Some(format!("exceeded preemption limit ({MAX_PREEMPTIONS}): {reason}"));
+                    node.trace.push(TraceEntry {
+                        timestamp_ns: now_ns,
+                        state: NodeState::Failed,
+                        summary: format!("Failed after repeated preemptions: {reason}"),
                         detail: None,
                     });
                     became_terminal = true;
@@ -664,7 +853,8 @@ impl RunGraph {
             } => {
                 let (can_retry, group_name) = {
                     let node = self.nodes.get(node_id).unwrap();
-                    (node.attempt <= node.spec.retries, node.spec.group.clone())
+                    let effective_attempts = node.attempt.saturating_sub(node.infra_requeues);
+                    (effective_attempts <= node.spec.retries, node.spec.group.clone())
                 };
                 if can_retry && group_name.is_none() {
                     self.admit_to_frontier(
@@ -748,7 +938,10 @@ impl RunGraph {
                     }
                     (
                         EdgeKind::Require | EdgeKind::Milestone(_),
-                        NodeEvent::Failed { .. } | NodeEvent::Cancelled { .. },
+                        NodeEvent::Failed { .. }
+                        | NodeEvent::Cancelled { .. }
+                        | NodeEvent::RunnerLost { .. }
+                        | NodeEvent::Preempted { .. },
                     ) => {
                         self.edges[edge_idx].already_relaxed = true;
                         self.prune_subgraph(&target, node_id, now_ns, &mut decisions);
@@ -770,6 +963,20 @@ impl RunGraph {
                             &mut decisions,
                         );
                     }
+                    (
+                        EdgeKind::Want,
+                        NodeEvent::RunnerLost { reason } | NodeEvent::Preempted { reason },
+                    ) => {
+                        self.relax_edge(
+                            edge_idx,
+                            Some(DegradedReason {
+                                upstream: node_id.to_string(),
+                                detail: format!("soft dependency runner lost: {reason}"),
+                            }),
+                            now_ns,
+                            &mut decisions,
+                        );
+                    }
                     (EdgeKind::Want, NodeEvent::Cancelled { reason }) => {
                         self.relax_edge(
                             edge_idx,
@@ -785,7 +992,9 @@ impl RunGraph {
                         EdgeKind::OrderOnly,
                         NodeEvent::Succeeded { .. }
                         | NodeEvent::Failed { .. }
-                        | NodeEvent::Cancelled { .. },
+                        | NodeEvent::Cancelled { .. }
+                        | NodeEvent::RunnerLost { .. }
+                        | NodeEvent::Preempted { .. },
                     ) => {
                         self.relax_edge(edge_idx, None, now_ns, &mut decisions);
                     }
@@ -799,12 +1008,567 @@ impl RunGraph {
             self.evaluate_service_teardowns(now_ns, &mut actions, &mut decisions);
         }
 
-        // 4. Re-evaluate Active Frontier against newly freed runner/GPU slots
+        // 4. Clear pins for any affinity group whose steps are all terminal
+        self.cleanup_finished_pins();
+
+        // 5. Re-evaluate Active Frontier against newly freed runner/GPU slots
         let dispatch_outcome = self.try_dispatch_frontier(runners, now_ns);
         actions.extend(dispatch_outcome.actions);
         decisions.extend(dispatch_outcome.decisions);
 
         Ok(FrontierOutcome { actions, decisions })
+    }
+
+    fn cleanup_finished_pins(&mut self) {
+        let finished_keys: Vec<String> = self
+            .affinity_pins
+            .keys()
+            .filter(|key| {
+                !self.nodes.values().any(|n| {
+                    !n.state.is_terminal()
+                        && n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+                })
+            })
+            .cloned()
+            .collect();
+        for k in finished_keys {
+            self.affinity_pins.remove(&k);
+        }
+    }
+
+    fn reconcile_unavailable_pins(
+        &mut self,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+        actions: &mut Vec<SchedulerAction>,
+        decisions: &mut Vec<SchedulerDecision>,
+    ) {
+        let pins: Vec<(String, String)> = self
+            .affinity_pins
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+
+        for (key, pinned_id) in pins {
+            let group_has_unfinished = self.nodes.values().any(|n| {
+                !n.state.is_terminal()
+                    && n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+            });
+            if !group_has_unfinished {
+                continue;
+            }
+            let runner_opt = runners.iter().find(|r| r.runner_id == pinned_id);
+            match runner_opt.map(|r| r.status) {
+                None => {
+                    // Pinned runner was removed from the fleet -> treat as lost and restart group
+                    let out = self.handle_runner_loss_without_dispatch(
+                        &pinned_id,
+                        true,
+                        "pinned runner missing from fleet",
+                        runners,
+                        now_ns,
+                    );
+                    actions.extend(out.actions);
+                    decisions.extend(out.decisions);
+                }
+                Some(crate::gpu::RunnerStatus::Cordoned | crate::gpu::RunnerStatus::Draining) => {
+                    // If no step in this group is still actively running on the cordoned runner,
+                    // restart the group elsewhere so subsequent steps do not deadlock.
+                    let has_active_running = self.nodes.values().any(|n| {
+                        n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+                            && n.assigned_runner.as_deref() == Some(pinned_id.as_str())
+                            && matches!(
+                                n.state,
+                                NodeState::Running | NodeState::Ready | NodeState::Stopping
+                            )
+                    });
+                    if !has_active_running {
+                        self.restart_single_pinned_group(
+                            &key,
+                            &pinned_id,
+                            true,
+                            true,
+                            "pinned runner cordoned/draining",
+                            runners,
+                            now_ns,
+                            actions,
+                            decisions,
+                        );
+                    }
+                }
+                Some(crate::gpu::RunnerStatus::Online | crate::gpu::RunnerStatus::Offline) => {}
+            }
+        }
+    }
+
+    /// Restarts unfinished affinity groups pinned to `runner_id` that have no step actively running
+    /// on `runner_id` (e.g. after an operator cordons/drains the runner between steps).
+    pub fn restart_idle_pinned_groups_for_runner(
+        &mut self,
+        runner_id: &str,
+        reason: &str,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+    ) -> FrontierOutcome {
+        let mut out =
+            self.restart_idle_pinned_groups_without_dispatch(runner_id, reason, runners, now_ns);
+        let dispatch = self.try_dispatch_frontier(runners, now_ns);
+        out.actions.extend(dispatch.actions);
+        out.decisions.extend(dispatch.decisions);
+        out
+    }
+
+    fn restart_idle_pinned_groups_without_dispatch(
+        &mut self,
+        runner_id: &str,
+        reason: &str,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+    ) -> FrontierOutcome {
+        let mut actions = Vec::new();
+        let mut decisions = Vec::new();
+
+        let eligible_keys: Vec<String> = self
+            .affinity_pins
+            .iter()
+            .filter(|(_, rid)| rid.as_str() == runner_id)
+            .map(|(k, _)| k.clone())
+            .filter(|key| {
+                let has_unfinished = self.nodes.values().any(|n| {
+                    !n.state.is_terminal()
+                        && n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+                });
+                let has_running_on_runner = self.nodes.values().any(|n| {
+                    n.spec.effective_affinity_key().as_deref() == Some(key.as_str())
+                        && n.assigned_runner.as_deref() == Some(runner_id)
+                        && matches!(
+                            n.state,
+                            NodeState::Running | NodeState::Ready | NodeState::Stopping
+                        )
+                });
+                has_unfinished && !has_running_on_runner
+            })
+            .collect();
+
+        for key in eligible_keys {
+            self.restart_single_pinned_group(
+                &key,
+                runner_id,
+                true,
+                true,
+                reason,
+                runners,
+                now_ns,
+                &mut actions,
+                &mut decisions,
+            );
+        }
+
+        FrontierOutcome { actions, decisions }
+    }
+
+    /// Handles the loss (heartbeat timeout or Spot preemption) of `lost_runner_id` across the run.
+    ///
+    /// - For any unfinished affinity group pinned to `lost_runner_id`: releases leases, checks
+    ///   step retry / preemption budgets, unpins the group, resets remaining and already-finished
+    ///   steps in that group (since their shared workspace on the lost runner is gone), and
+    ///   restarts the group from its root steps on another runner.
+    /// - For non-affinity (`affinity = "none"`) or unpinned steps assigned to `lost_runner_id`:
+    ///   handles each step independently via `NodeEvent::Preempted` / `NodeEvent::RunnerLost`.
+    pub fn handle_runner_loss(
+        &mut self,
+        lost_runner_id: &str,
+        preempted: bool,
+        reason: &str,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+    ) -> FrontierOutcome {
+        let mut out = self.handle_runner_loss_without_dispatch(
+            lost_runner_id,
+            preempted,
+            reason,
+            runners,
+            now_ns,
+        );
+        // Re-evaluate active frontier so restarted roots dispatch onto another online runner
+        let dispatch_out = self.try_dispatch_frontier(runners, now_ns);
+        out.actions.extend(dispatch_out.actions);
+        out.decisions.extend(dispatch_out.decisions);
+        out
+    }
+
+    fn handle_runner_loss_without_dispatch(
+        &mut self,
+        lost_runner_id: &str,
+        preempted: bool,
+        reason: &str,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+    ) -> FrontierOutcome {
+        let mut actions = Vec::new();
+        let mut decisions = Vec::new();
+        let mut handled_nodes: BTreeSet<NodeId> = BTreeSet::new();
+
+        let pinned_keys: Vec<String> = self
+            .affinity_pins
+            .iter()
+            .filter(|(_, rid)| rid.as_str() == lost_runner_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        for key in pinned_keys {
+            let group_nodes = self.restart_single_pinned_group(
+                &key,
+                lost_runner_id,
+                preempted,
+                false,
+                reason,
+                runners,
+                now_ns,
+                &mut actions,
+                &mut decisions,
+            );
+            for id in group_nodes {
+                handled_nodes.insert(id);
+            }
+        }
+
+        // 3. Handle any remaining non-affinity (opt-out) steps assigned to `lost_runner_id`
+        let remaining: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|n| {
+                !handled_nodes.contains(&n.id)
+                    && n.assigned_runner.as_deref() == Some(lost_runner_id)
+                    && matches!(
+                        n.state,
+                        NodeState::Dispatched
+                            | NodeState::Running
+                            | NodeState::Ready
+                            | NodeState::Stopping
+                    )
+            })
+            .map(|n| n.id.clone())
+            .collect();
+
+        for step_id in remaining {
+            let ev = if preempted {
+                NodeEvent::Preempted {
+                    reason: reason.to_string(),
+                }
+            } else {
+                NodeEvent::RunnerLost {
+                    reason: reason.to_string(),
+                }
+            };
+            if let Ok(out) = self.on_node_event(&step_id, ev, runners, now_ns) {
+                actions.extend(out.actions);
+                decisions.extend(out.decisions);
+            }
+        }
+
+        FrontierOutcome { actions, decisions }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restart_single_pinned_group(
+        &mut self,
+        key: &str,
+        lost_runner_id: &str,
+        preempted: bool,
+        emit_cancel_for_reset: bool,
+        reason: &str,
+        runners: &mut [RunnerRecord],
+        now_ns: u64,
+        actions: &mut Vec<SchedulerAction>,
+        decisions: &mut Vec<SchedulerDecision>,
+    ) -> Vec<NodeId> {
+        const MAX_INFRA_REQUEUES: u32 = 3;
+
+        let group_nodes: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|n| n.spec.effective_affinity_key().as_deref() == Some(key))
+            .map(|n| n.id.clone())
+            .collect();
+
+        let has_unfinished = group_nodes
+            .iter()
+            .any(|id| !self.nodes[id].state.is_terminal());
+        if !has_unfinished {
+            return Vec::new();
+        }
+
+        self.affinity_pins.remove(key);
+
+        // 1. Release leases; complete any Stopping service cleanly; fail running steps over budget
+        let mut failed_any = false;
+        for id in &group_nodes {
+            let (state, is_service, assigned_matches, attempt, infra_requeues, retries) = {
+                let n = &self.nodes[id];
+                (
+                    n.state,
+                    n.is_service(),
+                    n.assigned_runner.as_deref() == Some(lost_runner_id),
+                    n.attempt,
+                    n.infra_requeues,
+                    n.spec.retries,
+                )
+            };
+            if !assigned_matches {
+                continue;
+            }
+            if matches!(
+                state,
+                NodeState::Dispatched
+                    | NodeState::Running
+                    | NodeState::Ready
+                    | NodeState::Stopping
+            ) {
+                if emit_cancel_for_reset {
+                    actions.push(SchedulerAction::CancelStep {
+                        step_id: id.clone(),
+                        runner_id: Some(lost_runner_id.to_string()),
+                        attempt: Some(attempt),
+                        reason: format!("affinity group `{key}` restarted: {reason}"),
+                    });
+                }
+                self.release_resource_leases(id, runners, now_ns, decisions);
+            }
+
+            if is_service && state == NodeState::Stopping {
+                if let Some(node) = self.nodes.get_mut(id) {
+                    node.state = NodeState::Succeeded;
+                    node.exit_code = Some(0);
+                    node.finished_ns = Some(now_ns);
+                    node.trace.push(TraceEntry {
+                        timestamp_ns: now_ns,
+                        state: NodeState::Succeeded,
+                        summary: format!(
+                            "Service teardown completed (runner lost while stopping: {reason})"
+                        ),
+                        detail: None,
+                    });
+                }
+                continue;
+            }
+
+            if matches!(
+                state,
+                NodeState::Running | NodeState::Ready | NodeState::Stopping
+            ) {
+                let budget_exhausted = if preempted {
+                    infra_requeues >= MAX_INFRA_REQUEUES
+                } else {
+                    attempt.saturating_sub(infra_requeues) > retries
+                };
+                if budget_exhausted {
+                    if let Some(node) = self.nodes.get_mut(id) {
+                        node.state = NodeState::Failed;
+                        node.finished_ns = Some(now_ns);
+                        node.failure_reason = Some(format!("runner lost: {reason}"));
+                        node.trace.push(TraceEntry {
+                            timestamp_ns: now_ns,
+                            state: NodeState::Failed,
+                            summary: format!("Failed after runner lost: {reason}"),
+                            detail: None,
+                        });
+                    }
+                    self.relax_terminal_failure_edges(id, reason, now_ns, decisions);
+                    failed_any = true;
+                }
+            }
+        }
+        if failed_any {
+            self.evaluate_service_teardowns(now_ns, actions, decisions);
+        }
+
+        // 2. If any non-terminal work remains in the group, restart the group from its root steps
+        let still_has_unfinished = group_nodes
+            .iter()
+            .any(|id| !self.nodes[id].state.is_terminal());
+        if !still_has_unfinished {
+            return group_nodes;
+        }
+
+        let nodes_to_reset: Vec<NodeId> = group_nodes
+            .iter()
+            .filter(|id| {
+                !matches!(
+                    self.nodes[*id].state,
+                    NodeState::Failed | NodeState::Skipped | NodeState::Cancelled
+                )
+            })
+            .cloned()
+            .collect();
+        let reset_set: BTreeSet<NodeId> = nodes_to_reset.iter().cloned().collect();
+
+        // Guard against infinite workspace restarts if runners repeatedly die between steps
+        let hit_infra_cap = nodes_to_reset
+            .iter()
+            .any(|id| self.nodes[id].infra_requeues >= MAX_INFRA_REQUEUES);
+        if hit_infra_cap {
+            for id in &nodes_to_reset {
+                if !self.nodes[id].state.is_terminal() {
+                    if let Some(node) = self.nodes.get_mut(id) {
+                        node.state = NodeState::Failed;
+                        node.finished_ns = Some(now_ns);
+                        node.failure_reason = Some(format!(
+                            "affinity group `{key}` exceeded restart limit ({MAX_INFRA_REQUEUES}): {reason}"
+                        ));
+                        node.trace.push(TraceEntry {
+                            timestamp_ns: now_ns,
+                            state: NodeState::Failed,
+                            summary: format!(
+                                "Failed after repeated affinity group restarts: {reason}"
+                            ),
+                            detail: None,
+                        });
+                    }
+                    self.relax_terminal_failure_edges(id, reason, now_ns, decisions);
+                }
+            }
+            self.evaluate_service_teardowns(now_ns, actions, decisions);
+            return group_nodes;
+        }
+
+        // Reset group nodes (including already-Succeeded ones whose workspace was on the lost runner)
+        for id in &nodes_to_reset {
+            if let Some(node) = self.nodes.get_mut(id) {
+                let prev_state = node.state;
+                let count_as_infra = prev_state == NodeState::Succeeded
+                    || prev_state == NodeState::Dispatched
+                    || (preempted
+                        && matches!(
+                            prev_state,
+                            NodeState::Running | NodeState::Ready | NodeState::Stopping
+                        ));
+                if count_as_infra {
+                    node.infra_requeues += 1;
+                }
+                node.generation = node.generation.saturating_add(1);
+                node.state = NodeState::Pending;
+                node.assigned_runner = None;
+                node.assigned_gpus.clear();
+                node.waiting_reason = None;
+                node.started_ns = None;
+                node.ready_ns = None;
+                node.finished_ns = None;
+                node.exit_code = None;
+                node.failure_reason = None;
+                node.milestones_reached.clear();
+                node.degraded_deps
+                    .retain(|d| !reset_set.contains(&d.upstream));
+                node.trace.push(TraceEntry {
+                    timestamp_ns: now_ns,
+                    state: NodeState::Pending,
+                    summary: format!(
+                        "Reset for affinity group `{key}` restart (was {})",
+                        prev_state.as_str()
+                    ),
+                    detail: Some(reason.to_string()),
+                });
+            }
+        }
+
+        // Un-relax outgoing edges from reset nodes to reset nodes or still-Pending external nodes
+        let mut affected_targets: BTreeSet<NodeId> = reset_set.clone();
+        for edge in &mut self.edges {
+            if reset_set.contains(&edge.from)
+                && (reset_set.contains(&edge.to)
+                    || self
+                        .nodes
+                        .get(&edge.to)
+                        .is_some_and(|n| n.state == NodeState::Pending))
+            {
+                edge.already_relaxed = false;
+                affected_targets.insert(edge.to.clone());
+            }
+        }
+
+        // Recompute unresolved_count for affected nodes
+        for id in &affected_targets {
+            let count = self
+                .edges
+                .iter()
+                .filter(|e| e.to == *id && !e.already_relaxed)
+                .count();
+            if let Some(node) = self.nodes.get_mut(id) {
+                node.unresolved_count = count;
+            }
+        }
+
+        // Admit root steps of the restarted affinity group (unresolved_count == 0)
+        let roots: Vec<NodeId> = nodes_to_reset
+            .iter()
+            .filter(|id| {
+                self.nodes
+                    .get(*id)
+                    .is_some_and(|n| n.state == NodeState::Pending && n.unresolved_count == 0)
+            })
+            .cloned()
+            .collect();
+
+        decisions.push(SchedulerDecision {
+            step_id: None,
+            decision_type: "sys.scheduler.affinity_group_restart".to_string(),
+            reason: format!(
+                "Restarted affinity group `{key}` from roots {roots:?} after runner `{lost_runner_id}` lost ({reason})"
+            ),
+            timestamp_ns: now_ns,
+        });
+
+        for root_id in roots {
+            self.admit_to_frontier(
+                &root_id,
+                now_ns,
+                &format!("affinity group `{key}` restarted after runner `{lost_runner_id}` lost"),
+                decisions,
+            );
+        }
+
+        group_nodes
+    }
+
+    fn relax_terminal_failure_edges(
+        &mut self,
+        node_id: &str,
+        reason: &str,
+        now_ns: u64,
+        decisions: &mut Vec<SchedulerDecision>,
+    ) {
+        let outgoing_indices: Vec<usize> = self
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.from == node_id && !e.already_relaxed)
+            .map(|(idx, _)| idx)
+            .collect();
+
+        for edge_idx in outgoing_indices {
+            let edge_kind = self.edges[edge_idx].kind.clone();
+            let target = self.edges[edge_idx].to.clone();
+            match edge_kind {
+                EdgeKind::Require | EdgeKind::Milestone(_) => {
+                    self.edges[edge_idx].already_relaxed = true;
+                    self.prune_subgraph(&target, node_id, now_ns, decisions);
+                }
+                EdgeKind::Want => {
+                    self.relax_edge(
+                        edge_idx,
+                        Some(DegradedReason {
+                            upstream: node_id.to_string(),
+                            detail: format!("soft dependency runner lost: {reason}"),
+                        }),
+                        now_ns,
+                        decisions,
+                    );
+                }
+                EdgeKind::OrderOnly => {
+                    self.relax_edge(edge_idx, None, now_ns, decisions);
+                }
+            }
+        }
     }
 
     /// Audited dynamic fan-out: validates a pure-TOML subgraph and splices it into the live DAG.
@@ -854,6 +1618,8 @@ impl RunGraph {
                     est_duration_ms: est,
                     fifo_seq: 0,
                     attempt: 0,
+                    infra_requeues: 0,
+                    generation: 0,
                     waiting_reason: None,
                     assigned_runner: None,
                     assigned_gpus: vec![],
@@ -899,6 +1665,13 @@ impl RunGraph {
                 }
             }
         }
+
+        // Validate combined affinity groups do not span multiple targets
+        let all_specs: BTreeMap<String, StepSpec> = candidate_nodes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.spec.clone()))
+            .collect();
+        crate::pipeline::validate_affinity_groups(&all_specs)?;
 
         let topo = kahn_topo_sort(&candidate_nodes, &candidate_edges)?;
 
@@ -1165,6 +1938,7 @@ impl RunGraph {
                             actions.push(SchedulerAction::CancelStep {
                                 step_id: member.clone(),
                                 runner_id: node.assigned_runner.clone(),
+                                attempt: Some(node.attempt),
                                 reason: format!("supervision group `{group}` restart"),
                             });
                             self.release_resource_leases(&member, runners, now_ns, decisions);
@@ -1196,6 +1970,7 @@ impl RunGraph {
                 if let Some(node) = self.nodes.get_mut(&member) {
                     if !node.state.is_terminal() {
                         let runner = node.assigned_runner.clone();
+                        let attempt = node.attempt;
                         node.state = NodeState::Cancelled;
                         node.finished_ns = Some(now_ns);
                         node.failure_reason = Some(format!(
@@ -1204,6 +1979,7 @@ impl RunGraph {
                         actions.push(SchedulerAction::CancelStep {
                             step_id: member.clone(),
                             runner_id: runner,
+                            attempt: Some(attempt),
                             reason: format!("supervision group `{group}` budget exhausted"),
                         });
                     }
@@ -1309,6 +2085,7 @@ impl RunGraph {
             nodes: self.nodes.clone(),
             edges: self.edges.clone(),
             active_gpu_leases: self.active_leases.clone(),
+            affinity_pins: self.affinity_pins.clone(),
         }
     }
 

@@ -1,0 +1,718 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Elastic EC2 Spot overflow runner infrastructure for Raspberry CI in eu-north-1
+  (Linux x86_64 and aarch64 Graviton). Egress-only networking over Tailscale,
+  IMDSv2 required, encrypted gp3 volumes, and least-privilege IAM.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+Parameters:
+  ServerId:
+    Type: String
+    Default: rci-main
+    AllowedPattern: "^[a-zA-Z0-9_-]{1,32}$"
+    Description: Logical control-plane ID stored in rci:server EC2 tags and SSM token paths.
+
+  ServerUrl:
+    Type: String
+    Default: "http://rci-server.tailnet-example.ts.net:8443"
+    Description: Control-plane URL reachable over your Tailscale tailnet.
+
+  TailscaleTag:
+    Type: String
+    Default: "tag:rci-elastic"
+    AllowedPattern: "^tag:[a-zA-Z0-9-]+$"
+    Description: Tailscale ACL tag advertised by ephemeral elastic runners.
+
+  RunnerReleaseBaseUrl:
+    Type: String
+    Default: "https://github.com/project-strange-quark/raspberry-ci/releases/download/v0.1.0"
+    Description: Base URL serving rci-runner-linux-x86_64 and rci-runner-linux-aarch64 binaries.
+
+  RunnerSha256X8664:
+    Type: String
+    Default: ""
+    Description: Optional SHA-256 hex digest to verify rci-runner-linux-x86_64 on boot.
+
+  RunnerSha256Aarch64:
+    Type: String
+    Default: ""
+    Description: Optional SHA-256 hex digest to verify rci-runner-linux-aarch64 on boot.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID in eu-north-1 (for example, the project's default VPC).
+
+  Debian13Amd64Ami:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/debian/release/13/latest/amd64
+    Description: Official Debian 13 (trixie) amd64 AMI resolved via public SSM parameter.
+
+  Debian13Arm64Ami:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/debian/release/13/latest/arm64
+    Description: Official Debian 13 (trixie) arm64 AMI resolved via public SSM parameter.
+
+  RootVolumeSizeGiB:
+    Type: Number
+    Default: 100
+    MinValue: 50
+    MaxValue: 500
+    Description: Encrypted gp3 root volume size in GiB (sized for Rust + Node builds).
+
+  MaxLifetimeSecs:
+    Type: Number
+    Default: 21600
+    MinValue: 1800
+    MaxValue: 86400
+    Description: On-instance watchdog hard lifetime limit in seconds (default 6h).
+
+  WatchdogIdleSecs:
+    Type: Number
+    Default: 900
+    MinValue: 300
+    MaxValue: 7200
+    Description: On-instance idle poweroff backstop in seconds (default 15m, > server 10m).
+
+  WatchdogUnreachableSecs:
+    Type: Number
+    Default: 900
+    MinValue: 300
+    MaxValue: 7200
+    Description: On-instance poweroff timeout when rci-server is unreachable (default 15m).
+
+Resources:
+  TailscaleAuthKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Stores the tagged, ephemeral, pre-authorized Tailscale auth key outside user data.
+        must: >-
+          Deploy without a SecretString value; operator sets the real key out-of-band after stack creation.
+    Properties:
+      Name: !Sub "${AWS::StackName}-tailscale-auth-key"
+      Description: >-
+        Tagged, ephemeral, pre-authorized Tailscale auth key for Raspberry CI elastic runners.
+        Populate value out-of-band after deploying this stack.
+      Tags:
+        - Key: rci:managed
+          Value: "true"
+        - Key: rci:server
+          Value: !Ref ServerId
+
+  ElasticRunnerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Egress-only security group for elastic runners connecting outbound over Tailscale.
+        must: >-
+          Zero inbound rules (no SSH, no public ports). Runners only make outbound HTTPS/WireGuard connections.
+    Properties:
+      GroupDescription: !Sub "${AWS::StackName} egress-only security group for Raspberry CI elastic runners"
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+          Description: Allow outbound internet, AWS API, and Tailscale WireGuard traffic
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-elastic-runner-sg"
+        - Key: rci:managed
+          Value: "true"
+        - Key: rci:server
+          Value: !Ref ServerId
+
+  ElasticRunnerRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Least-privilege EC2 instance role for fetching Tailscale key and one-time enrollment token.
+        must: >-
+          Restrict Secrets Manager access strictly to TailscaleAuthKeySecret and SSM access strictly
+          to /rci/enroll/<ServerId>/* so compromised builds cannot access unrelated AWS project secrets.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ElasticRunnerBootstrapLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadTailscaleAuthKey
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref TailscaleAuthKeySecret
+              - Sid: ConsumeOneTimeEnrollmentToken
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:DeleteParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/rci/enroll/${ServerId}/*"
+      Tags:
+        - Key: rci:managed
+          Value: "true"
+        - Key: rci:server
+          Value: !Ref ServerId
+
+  ElasticRunnerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Binds ElasticRunnerRole to elastic EC2 Spot instances launched by the two launch templates.
+        must: Reference ElasticRunnerRole only.
+    Properties:
+      Roles:
+        - !Ref ElasticRunnerRole
+
+  LaunchTemplateX8664:
+    Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Hardened Debian 13 (trixie) launch template for linux/x86_64 Spot overflow runners.
+        must: >-
+          Enforce IMDSv2 (HttpTokens=required, hop limit 2), encrypted gp3 root volume, no SSH key pair,
+          and InstanceInitiatedShutdownBehavior=terminate so watchdog poweroff always terminates the instance.
+    Properties:
+      LaunchTemplateName: !Sub "${AWS::StackName}-linux-x86_64"
+      LaunchTemplateData:
+        ImageId: !Ref Debian13Amd64Ami
+        IamInstanceProfile:
+          Arn: !GetAtt ElasticRunnerInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref ElasticRunnerSecurityGroup
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+          InstanceMetadataTags: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: !Ref RootVolumeSizeGiB
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: rci:managed
+                Value: "true"
+              - Key: rci:server
+                Value: !Ref ServerId
+              - Key: rci:target
+                Value: linux/x86_64
+          - ResourceType: volume
+            Tags:
+              - Key: rci:managed
+                Value: "true"
+              - Key: rci:server
+                Value: !Ref ServerId
+        UserData:
+          Fn::Base64: !Sub |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            exec > >(tee -a /var/log/rci-bootstrap.log) 2>&1
+
+            # Fail closed: if bootstrap aborts for any reason, terminate via shutdown
+            trap 'echo "[rci-bootstrap] fatal error on line $LINENO; shutting down"; systemctl poweroff -f || poweroff -f' ERR
+
+            ARCH="x86_64"
+            NODE_ARCH="x64"
+            NODE_VER="26.14.0"
+            RUST_VER="1.98.1"
+            AWS_REGION="${AWS::Region}"
+            SERVER_ID="${ServerId}"
+            SERVER_URL="${ServerUrl}"
+            TS_SECRET_ARN="${TailscaleAuthKeySecret}"
+            TS_TAG="${TailscaleTag}"
+            RUNNER_BASE_URL="${RunnerReleaseBaseUrl}"
+            RUNNER_SHA256="${RunnerSha256X8664}"
+            MAX_LIFETIME_SECS="${MaxLifetimeSecs}"
+            WATCHDOG_IDLE_SECS="${WatchdogIdleSecs}"
+            WATCHDOG_UNREACHABLE_SECS="${WatchdogUnreachableSecs}"
+
+            export DEBIAN_FRONTEND=noninteractive
+
+            # 1. Install on-instance watchdog first so even a hung bootstrap terminates
+            cat >/usr/local/bin/rci-elastic-watchdog <<'WDEOF'
+            #!/usr/bin/env bash
+            set -euo pipefail
+            STATE_FILE="/home/rci/.rci-runner/watchdog-state.json"
+            UPTIME_SECS=$(awk '{print int($1)}' /proc/uptime)
+            NOW_EPOCH=$(date +%s)
+            if [ "$UPTIME_SECS" -ge "$MAX_LIFETIME_SECS" ]; then
+              logger -t rci-watchdog "max lifetime ($MAX_LIFETIME_SECS s) reached; powering off"
+              systemctl poweroff
+              exit 0
+            fi
+            if [ ! -f "$STATE_FILE" ]; then
+              if [ "$UPTIME_SECS" -ge "$WATCHDOG_UNREACHABLE_SECS" ]; then
+                logger -t rci-watchdog "runner never initialized within $WATCHDOG_UNREACHABLE_SECS s; powering off"
+                systemctl poweroff
+              fi
+              exit 0
+            fi
+            LAST_CONTACT=$(jq -r '.last_server_contact_epoch // 0' "$STATE_FILE")
+            LAST_BUSY=$(jq -r '.last_busy_epoch // 0' "$STATE_FILE")
+            ACTIVE_STEPS=$(jq -r '.active_steps // 0' "$STATE_FILE")
+            if [ $((NOW_EPOCH - LAST_CONTACT)) -ge "$WATCHDOG_UNREACHABLE_SECS" ]; then
+              logger -t rci-watchdog "control plane unreachable for >= $WATCHDOG_UNREACHABLE_SECS s; powering off"
+              systemctl poweroff
+              exit 0
+            fi
+            if [ "$ACTIVE_STEPS" -eq 0 ] && [ $((NOW_EPOCH - LAST_BUSY)) -ge "$WATCHDOG_IDLE_SECS" ]; then
+              logger -t rci-watchdog "runner idle for >= $WATCHDOG_IDLE_SECS s; powering off"
+              systemctl poweroff
+              exit 0
+            fi
+            WDEOF
+            chmod 0755 /usr/local/bin/rci-elastic-watchdog
+
+            cat >/etc/systemd/system/rci-elastic-watchdog.service <<EOF
+            [Unit]
+            Description=Raspberry CI Elastic Runner Shutdown Watchdog
+            [Service]
+            Type=oneshot
+            Environment=MAX_LIFETIME_SECS=$MAX_LIFETIME_SECS
+            Environment=WATCHDOG_IDLE_SECS=$WATCHDOG_IDLE_SECS
+            Environment=WATCHDOG_UNREACHABLE_SECS=$WATCHDOG_UNREACHABLE_SECS
+            ExecStart=/usr/local/bin/rci-elastic-watchdog
+            EOF
+
+            cat >/etc/systemd/system/rci-elastic-watchdog.timer <<'EOF'
+            [Unit]
+            Description=Run Raspberry CI Elastic Watchdog every 60s
+            [Timer]
+            OnBootSec=60s
+            OnUnitActiveSec=60s
+            [Install]
+            WantedBy=timers.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable --now rci-elastic-watchdog.timer
+
+            # 2. System packages
+            apt-get update -y
+            apt-get install -y --no-install-recommends \
+              build-essential pkg-config libfontconfig1-dev libclang-dev clang \
+              git curl xz-utils fonts-liberation2 ca-certificates jq gnupg awscli
+
+            # 3. Read instance identity & tags via IMDSv2
+            IMDS_TOKEN=$(curl -sS -X PUT "http://169.254.169.254/latest/api/token" \
+              -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            INSTANCE_ID=$(curl -sS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+              "http://169.254.169.254/latest/meta-data/instance-id")
+            INSTANCE_TYPE=$(curl -sS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+              "http://169.254.169.254/latest/meta-data/instance-type")
+            RUNNER_ID=$(curl -sS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+              "http://169.254.169.254/latest/meta-data/tags/instance/rci:runner-id")
+            RUNNER_SUFFIX=$(printf '%s' "$RUNNER_ID" | sed 's/^rn_linux_x86_64_//')
+
+            # 4. Install & connect Tailscale with ephemeral, tagged, pre-authorized key
+            install -d -m 0755 /usr/share/keyrings
+            curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg \
+              | tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null
+            curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.tailscale-keyring.list \
+              | tee /etc/apt/sources.list.d/tailscale.list >/dev/null
+            apt-get update -y
+            apt-get install -y tailscale
+            systemctl enable --now tailscaled
+            TS_AUTH_KEY=$(aws secretsmanager get-secret-value \
+              --region "$AWS_REGION" --secret-id "$TS_SECRET_ARN" \
+              --query SecretString --output text)
+            tailscale up --auth-key="$TS_AUTH_KEY" --advertise-tags="$TS_TAG" \
+              --hostname="$RUNNER_ID" --accept-dns=true
+            unset TS_AUTH_KEY
+
+            # 5. Prepare rci user & Strange Quark repo cache paths
+            id -u rci >/dev/null 2>&1 || useradd -m -s /bin/bash rci
+            install -d -o rci -g rci -m 0755 /home/rci/.rci-runner /home/rci/.rci-runner/repos /mnt/rci-cache/repos
+
+            # 6. Install Node 26.14.0 (verified against official SHASUMS256.txt)
+            NODE_TARBALL="node-v$NODE_VER-linux-$NODE_ARCH.tar.xz"
+            curl -fsSL "https://nodejs.org/dist/v$NODE_VER/$NODE_TARBALL" -o "/tmp/$NODE_TARBALL"
+            curl -fsSL "https://nodejs.org/dist/v$NODE_VER/SHASUMS256.txt" -o /tmp/node-shasums.txt
+            (cd /tmp && grep " $NODE_TARBALL\$" node-shasums.txt | sha256sum -c -)
+            tar -xJf "/tmp/$NODE_TARBALL" -C /usr/local --strip-components=1
+            rm -f "/tmp/$NODE_TARBALL" /tmp/node-shasums.txt
+
+            # 7. Install rustup + Rust 1.98.1 for rci user
+            su - rci -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain $RUST_VER --profile minimal"
+
+            # 8. Install rci-runner binary from GitHub releases
+            curl -fsSL "$RUNNER_BASE_URL/rci-runner-linux-$ARCH" -o /usr/local/bin/rci-runner
+            if [ -n "$RUNNER_SHA256" ]; then
+              echo "$RUNNER_SHA256  /usr/local/bin/rci-runner" | sha256sum -c -
+            fi
+            chmod 0755 /usr/local/bin/rci-runner
+
+            # 9. Consume one-time enrollment token from SSM Parameter Store and enroll
+            PARAM_NAME="/rci/enroll/$SERVER_ID/$RUNNER_ID"
+            ENROLL_TOKEN=$(aws ssm get-parameter --region "$AWS_REGION" \
+              --name "$PARAM_NAME" --with-decryption --query Parameter.Value --output text)
+            aws ssm delete-parameter --region "$AWS_REGION" --name "$PARAM_NAME" || true
+            su - rci -c "/usr/local/bin/rci-runner --state-dir /home/rci/.rci-runner join '$SERVER_URL' \
+              --token '$ENROLL_TOKEN' --name '$RUNNER_SUFFIX' \
+              --label elastic=true --label provider=aws-ec2 \
+              --label instance_id='$INSTANCE_ID' --label instance_type='$INSTANCE_TYPE'"
+            unset ENROLL_TOKEN
+
+            # 10. Start rci-runner daemon with --max-concurrent 1 and IMDSv2 Spot watcher
+            cat >/etc/systemd/system/rci-runner.service <<'EOF'
+            [Unit]
+            Description=Raspberry CI Elastic Runner
+            After=network-online.target tailscaled.service
+            Wants=network-online.target tailscaled.service
+            [Service]
+            Type=simple
+            User=rci
+            Group=rci
+            WorkingDirectory=/home/rci
+            Environment=HOME=/home/rci
+            Environment=PATH=/home/rci/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+            ExecStart=/usr/local/bin/rci-runner --state-dir /home/rci/.rci-runner run --max-concurrent 1 --watch-ec2-spot
+            Restart=on-failure
+            RestartSec=5
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable --now rci-runner.service
+
+  LaunchTemplateAarch64:
+    Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Hardened Debian 13 (trixie) launch template for linux/aarch64 (Graviton) Spot overflow runners.
+        must: >-
+          Enforce IMDSv2 (HttpTokens=required, hop limit 2), encrypted gp3 root volume, no SSH key pair,
+          and InstanceInitiatedShutdownBehavior=terminate; pre-create /mnt/rci-cache/repos for aarch64 builds.
+    Properties:
+      LaunchTemplateName: !Sub "${AWS::StackName}-linux-aarch64"
+      LaunchTemplateData:
+        ImageId: !Ref Debian13Arm64Ami
+        IamInstanceProfile:
+          Arn: !GetAtt ElasticRunnerInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref ElasticRunnerSecurityGroup
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 2
+          InstanceMetadataTags: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: !Ref RootVolumeSizeGiB
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: rci:managed
+                Value: "true"
+              - Key: rci:server
+                Value: !Ref ServerId
+              - Key: rci:target
+                Value: linux/aarch64
+          - ResourceType: volume
+            Tags:
+              - Key: rci:managed
+                Value: "true"
+              - Key: rci:server
+                Value: !Ref ServerId
+        UserData:
+          Fn::Base64: !Sub |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            exec > >(tee -a /var/log/rci-bootstrap.log) 2>&1
+
+            trap 'echo "[rci-bootstrap] fatal error on line $LINENO; shutting down"; systemctl poweroff -f || poweroff -f' ERR
+
+            ARCH="aarch64"
+            NODE_ARCH="arm64"
+            NODE_VER="26.14.0"
+            RUST_VER="1.98.1"
+            AWS_REGION="${AWS::Region}"
+            SERVER_ID="${ServerId}"
+            SERVER_URL="${ServerUrl}"
+            TS_SECRET_ARN="${TailscaleAuthKeySecret}"
+            TS_TAG="${TailscaleTag}"
+            RUNNER_BASE_URL="${RunnerReleaseBaseUrl}"
+            RUNNER_SHA256="${RunnerSha256Aarch64}"
+            MAX_LIFETIME_SECS="${MaxLifetimeSecs}"
+            WATCHDOG_IDLE_SECS="${WatchdogIdleSecs}"
+            WATCHDOG_UNREACHABLE_SECS="${WatchdogUnreachableSecs}"
+
+            export DEBIAN_FRONTEND=noninteractive
+
+            cat >/usr/local/bin/rci-elastic-watchdog <<'WDEOF'
+            #!/usr/bin/env bash
+            set -euo pipefail
+            STATE_FILE="/home/rci/.rci-runner/watchdog-state.json"
+            UPTIME_SECS=$(awk '{print int($1)}' /proc/uptime)
+            NOW_EPOCH=$(date +%s)
+            if [ "$UPTIME_SECS" -ge "$MAX_LIFETIME_SECS" ]; then
+              logger -t rci-watchdog "max lifetime ($MAX_LIFETIME_SECS s) reached; powering off"
+              systemctl poweroff
+              exit 0
+            fi
+            if [ ! -f "$STATE_FILE" ]; then
+              if [ "$UPTIME_SECS" -ge "$WATCHDOG_UNREACHABLE_SECS" ]; then
+                logger -t rci-watchdog "runner never initialized within $WATCHDOG_UNREACHABLE_SECS s; powering off"
+                systemctl poweroff
+              fi
+              exit 0
+            fi
+            LAST_CONTACT=$(jq -r '.last_server_contact_epoch // 0' "$STATE_FILE")
+            LAST_BUSY=$(jq -r '.last_busy_epoch // 0' "$STATE_FILE")
+            ACTIVE_STEPS=$(jq -r '.active_steps // 0' "$STATE_FILE")
+            if [ $((NOW_EPOCH - LAST_CONTACT)) -ge "$WATCHDOG_UNREACHABLE_SECS" ]; then
+              logger -t rci-watchdog "control plane unreachable for >= $WATCHDOG_UNREACHABLE_SECS s; powering off"
+              systemctl poweroff
+              exit 0
+            fi
+            if [ "$ACTIVE_STEPS" -eq 0 ] && [ $((NOW_EPOCH - LAST_BUSY)) -ge "$WATCHDOG_IDLE_SECS" ]; then
+              logger -t rci-watchdog "runner idle for >= $WATCHDOG_IDLE_SECS s; powering off"
+              systemctl poweroff
+              exit 0
+            fi
+            WDEOF
+            chmod 0755 /usr/local/bin/rci-elastic-watchdog
+
+            cat >/etc/systemd/system/rci-elastic-watchdog.service <<EOF
+            [Unit]
+            Description=Raspberry CI Elastic Runner Shutdown Watchdog
+            [Service]
+            Type=oneshot
+            Environment=MAX_LIFETIME_SECS=$MAX_LIFETIME_SECS
+            Environment=WATCHDOG_IDLE_SECS=$WATCHDOG_IDLE_SECS
+            Environment=WATCHDOG_UNREACHABLE_SECS=$WATCHDOG_UNREACHABLE_SECS
+            ExecStart=/usr/local/bin/rci-elastic-watchdog
+            EOF
+
+            cat >/etc/systemd/system/rci-elastic-watchdog.timer <<'EOF'
+            [Unit]
+            Description=Run Raspberry CI Elastic Watchdog every 60s
+            [Timer]
+            OnBootSec=60s
+            OnUnitActiveSec=60s
+            [Install]
+            WantedBy=timers.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable --now rci-elastic-watchdog.timer
+
+            apt-get update -y
+            apt-get install -y --no-install-recommends \
+              build-essential pkg-config libfontconfig1-dev libclang-dev clang \
+              git curl xz-utils fonts-liberation2 ca-certificates jq gnupg awscli
+
+            IMDS_TOKEN=$(curl -sS -X PUT "http://169.254.169.254/latest/api/token" \
+              -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
+            INSTANCE_ID=$(curl -sS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+              "http://169.254.169.254/latest/meta-data/instance-id")
+            INSTANCE_TYPE=$(curl -sS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+              "http://169.254.169.254/latest/meta-data/instance-type")
+            RUNNER_ID=$(curl -sS -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+              "http://169.254.169.254/latest/meta-data/tags/instance/rci:runner-id")
+            RUNNER_SUFFIX=$(printf '%s' "$RUNNER_ID" | sed 's/^rn_linux_aarch64_//')
+
+            install -d -m 0755 /usr/share/keyrings
+            curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg \
+              | tee /usr/share/keyrings/tailscale-archive-keyring.gpg >/dev/null
+            curl -fsSL https://pkgs.tailscale.com/stable/debian/trixie.tailscale-keyring.list \
+              | tee /etc/apt/sources.list.d/tailscale.list >/dev/null
+            apt-get update -y
+            apt-get install -y tailscale
+            systemctl enable --now tailscaled
+            TS_AUTH_KEY=$(aws secretsmanager get-secret-value \
+              --region "$AWS_REGION" --secret-id "$TS_SECRET_ARN" \
+              --query SecretString --output text)
+            tailscale up --auth-key="$TS_AUTH_KEY" --advertise-tags="$TS_TAG" \
+              --hostname="$RUNNER_ID" --accept-dns=true
+            unset TS_AUTH_KEY
+
+            id -u rci >/dev/null 2>&1 || useradd -m -s /bin/bash rci
+            install -d -o rci -g rci -m 0755 /home/rci/.rci-runner /home/rci/.rci-runner/repos /mnt/rci-cache/repos
+
+            NODE_TARBALL="node-v$NODE_VER-linux-$NODE_ARCH.tar.xz"
+            curl -fsSL "https://nodejs.org/dist/v$NODE_VER/$NODE_TARBALL" -o "/tmp/$NODE_TARBALL"
+            curl -fsSL "https://nodejs.org/dist/v$NODE_VER/SHASUMS256.txt" -o /tmp/node-shasums.txt
+            (cd /tmp && grep " $NODE_TARBALL\$" node-shasums.txt | sha256sum -c -)
+            tar -xJf "/tmp/$NODE_TARBALL" -C /usr/local --strip-components=1
+            rm -f "/tmp/$NODE_TARBALL" /tmp/node-shasums.txt
+
+            su - rci -c "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain $RUST_VER --profile minimal"
+
+            curl -fsSL "$RUNNER_BASE_URL/rci-runner-linux-$ARCH" -o /usr/local/bin/rci-runner
+            if [ -n "$RUNNER_SHA256" ]; then
+              echo "$RUNNER_SHA256  /usr/local/bin/rci-runner" | sha256sum -c -
+            fi
+            chmod 0755 /usr/local/bin/rci-runner
+
+            PARAM_NAME="/rci/enroll/$SERVER_ID/$RUNNER_ID"
+            ENROLL_TOKEN=$(aws ssm get-parameter --region "$AWS_REGION" \
+              --name "$PARAM_NAME" --with-decryption --query Parameter.Value --output text)
+            aws ssm delete-parameter --region "$AWS_REGION" --name "$PARAM_NAME" || true
+            su - rci -c "/usr/local/bin/rci-runner --state-dir /home/rci/.rci-runner join '$SERVER_URL' \
+              --token '$ENROLL_TOKEN' --name '$RUNNER_SUFFIX' \
+              --label elastic=true --label provider=aws-ec2 \
+              --label instance_id='$INSTANCE_ID' --label instance_type='$INSTANCE_TYPE'"
+            unset ENROLL_TOKEN
+
+            cat >/etc/systemd/system/rci-runner.service <<'EOF'
+            [Unit]
+            Description=Raspberry CI Elastic Runner
+            After=network-online.target tailscaled.service
+            Wants=network-online.target tailscaled.service
+            [Service]
+            Type=simple
+            User=rci
+            Group=rci
+            WorkingDirectory=/home/rci
+            Environment=HOME=/home/rci
+            Environment=PATH=/home/rci/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+            ExecStart=/usr/local/bin/rci-runner --state-dir /home/rci/.rci-runner run --max-concurrent 1 --watch-ec2-spot
+            Restart=on-failure
+            RestartSec=5
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl daemon-reload
+            systemctl enable --now rci-runner.service
+
+  ControlPlanePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Least-privilege managed policy for the out-of-AWS rci-server control plane principal.
+        must: >-
+          Allow launching only from LaunchTemplateX8664 and LaunchTemplateAarch64, PassRole only for
+          ElasticRunnerRole to ec2.amazonaws.com, TerminateInstances only on instances tagged
+          rci:managed=true and rci:server=<ServerId>, and SSM token writes only under /rci/enroll/<ServerId>/*.
+    Properties:
+      ManagedPolicyName: !Sub "${AWS::StackName}-control-plane-policy"
+      Description: Least-privilege EC2 Spot scaling policy for Raspberry CI control plane
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ReadOnlyEc2Describes
+            Effect: Allow
+            Action:
+              - ec2:DescribeInstances
+              - ec2:DescribeFleets
+              - ec2:DescribeLaunchTemplates
+              - ec2:DescribeLaunchTemplateVersions
+              - ec2:DescribeInstanceTypeOfferings
+              - ec2:DescribeSubnets
+            Resource: "*"
+          - Sid: LaunchFromApprovedTemplatesOnly
+            Effect: Allow
+            Action:
+              - ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateX8664}"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateAarch64}"
+          - Sid: CreateInstantSpotFleetAndTaggedResources
+            Effect: Allow
+            Action:
+              - ec2:CreateFleet
+              - ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:fleet/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+            Condition:
+              StringEquals:
+                aws:RequestTag/rci:managed: "true"
+                aws:RequestTag/rci:server: !Ref ServerId
+          - Sid: RunInstancesNetworkAndImageDependencies
+            Effect: Allow
+            Action:
+              - ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::image/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${ElasticRunnerSecurityGroup}"
+          - Sid: TagResourcesAtLaunchOnly
+            Effect: Allow
+            Action:
+              - ec2:CreateTags
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:fleet/*"
+            Condition:
+              StringEquals:
+                ec2:CreateAction:
+                  - RunInstances
+                  - CreateFleet
+          - Sid: PassElasticRunnerRoleOnly
+            Effect: Allow
+            Action:
+              - iam:PassRole
+            Resource: !GetAtt ElasticRunnerRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: ec2.amazonaws.com
+          - Sid: AllowSpotServiceLinkedRoleIfMissing
+            Effect: Allow
+            Action:
+              - iam:CreateServiceLinkedRole
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot"
+            Condition:
+              StringEquals:
+                iam:AWSServiceName: spot.amazonaws.com
+          - Sid: TerminateManagedInstancesOnly
+            Effect: Allow
+            Action:
+              - ec2:TerminateInstances
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+            Condition:
+              StringEquals:
+                ec2:ResourceTag/rci:managed: "true"
+                ec2:ResourceTag/rci:server: !Ref ServerId
+          - Sid: WriteAndCleanupOneTimeEnrollmentTokens
+            Effect: Allow
+            Action:
+              - ssm:PutParameter
+              - ssm:DeleteParameter
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/rci/enroll/${ServerId}/*"
+
+Outputs:
+  LaunchTemplateX8664Id:
+    Description: Launch template ID for linux/x86_64 Spot runners
+    Value: !Ref LaunchTemplateX8664
+
+  LaunchTemplateAarch64Id:
+    Description: Launch template ID for linux/aarch64 (Graviton) Spot runners
+    Value: !Ref LaunchTemplateAarch64
+
+  TailscaleAuthKeySecretArn:
+    Description: Secrets Manager ARN where you must store the ephemeral, tagged Tailscale auth key
+    Value: !Ref TailscaleAuthKeySecret
+
+  ElasticRunnerSecurityGroupId:
+    Description: Egress-only security group attached to elastic runners
+    Value: !Ref ElasticRunnerSecurityGroup
+
+  ElasticRunnerRoleArn:
+    Description: IAM role attached to elastic EC2 instances via instance profile
+    Value: !GetAtt ElasticRunnerRole.Arn
+
+  ControlPlanePolicyArn:
+    Description: Least-privilege IAM ManagedPolicy ARN to attach to the rci-server principal
+    Value: !Ref ControlPlanePolicy

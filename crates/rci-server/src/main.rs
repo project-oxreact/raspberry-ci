@@ -1,3 +1,4 @@
+mod elastic;
 mod routes;
 mod state;
 
@@ -49,6 +50,12 @@ enum Commands {
         embedded_runner: bool,
         #[arg(long)]
         base_workspace: Option<PathBuf>,
+        /// Mark a runner offline if no heartbeat is received within this many seconds.
+        #[arg(long, env = "RCI_HEARTBEAT_TIMEOUT_SECS", default_value_t = 300)]
+        heartbeat_timeout_secs: u64,
+        /// Optional TOML configuration enabling elastic AWS EC2 Spot overflow runners (off by default).
+        #[arg(long, env = "RCI_ELASTIC_CONFIG")]
+        elastic_config: Option<PathBuf>,
     },
     /// Generate a fresh one-time runner enrollment token.
     Token {
@@ -90,11 +97,30 @@ async fn main() -> Result<()> {
             bind,
             embedded_runner,
             base_workspace,
+            heartbeat_timeout_secs,
+            elastic_config,
         } => {
             let state = ServerState::load(&cli.data_dir, cli.passphrase.as_deref())?;
             if embedded_runner {
                 spawn_embedded_runner(state.clone(), base_workspace);
             }
+            spawn_heartbeat_monitor(state.clone(), heartbeat_timeout_secs);
+
+            let elastic_enabled = if let Some(cfg_path) = elastic_config {
+                let cfg = elastic::config::ElasticConfig::load_from_file(&cfg_path)?;
+                if cfg.enabled {
+                    start_elastic_provider(state.clone(), cfg).await?;
+                    true
+                } else {
+                    tracing::info!(
+                        path = %cfg_path.display(),
+                        "elastic config loaded with enabled=false; overflow capacity disabled"
+                    );
+                    false
+                }
+            } else {
+                false
+            };
 
             let app = build_router(state.clone());
             let addr: SocketAddr = bind.parse()?;
@@ -103,6 +129,8 @@ async fn main() -> Result<()> {
                 data_dir = %cli.data_dir.display(),
                 ledger_pubkey = %state.signer.pubkey_hex(),
                 embedded_runner,
+                heartbeat_timeout_secs,
+                elastic_enabled,
                 "Raspberry CI control plane listening"
             );
             let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -113,6 +141,52 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "aws-ec2")]
+async fn start_elastic_provider(
+    state: Arc<ServerState>,
+    cfg: elastic::config::ElasticConfig,
+) -> Result<()> {
+    let provider = elastic::aws_ec2::AwsEc2Provider::new(cfg.aws.clone()).await?;
+    let clock = Arc::new(elastic::provider::SystemClock);
+    elastic::spawn_elastic_scaler(state, cfg, provider, clock)
+}
+
+#[cfg(not(feature = "aws-ec2"))]
+async fn start_elastic_provider(
+    _state: Arc<ServerState>,
+    _cfg: elastic::config::ElasticConfig,
+) -> Result<()> {
+    anyhow::bail!(
+        "elastic AWS capacity is enabled in config, but rci-server was built without the `aws-ec2` feature; rebuild with `cargo build -p rci-server --features aws-ec2`"
+    )
+}
+
+/// Periodically marks runners offline when heartbeats stop and recovers their steps.
+/// Waits one full `timeout_secs` boot grace period before the first reap so runners
+/// have time to reconnect after a control-plane restart or upgrade.
+fn spawn_heartbeat_monitor(state: Arc<ServerState>, timeout_secs: u64) {
+    let timeout_ns = timeout_secs.saturating_mul(1_000_000_000);
+    let interval = Duration::from_secs((timeout_secs / 4).clamp(1, 5));
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(timeout_secs)).await;
+        let mut ticker = tokio::time::interval(interval);
+        loop {
+            ticker.tick().await;
+            match state.reap_stale_runners_respecting_boot_grace(now_ns(), timeout_ns) {
+                Ok(reaped) if !reaped.is_empty() => {
+                    tracing::warn!(runners = ?reaped, timeout_secs, "marked stale runners offline");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "heartbeat monitor tick failed");
+                }
+            }
+        }
+    });
+}
+
+type StepStopMap = Arc<Mutex<HashMap<(String, String, u32), oneshot::Sender<String>>>>;
+
 /// Optional embedded host runner loop so single-machine self-hosted installations work out of the box.
 fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf>) {
     tokio::spawn(async move {
@@ -120,23 +194,14 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
         let runner_id = new_runner_id(&target.os, &target.arch, "embedded");
         let caps = detect_host_supervision_caps();
         let active_steps = Arc::new(AtomicU32::new(0));
-        let stop_map: Arc<Mutex<HashMap<(String, String), oneshot::Sender<String>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let stop_map: StepStopMap = Arc::new(Mutex::new(HashMap::new()));
         let work_dir = state.data_dir.join("work");
         let _ = std::fs::create_dir_all(&work_dir);
 
         loop {
             let gpus = discover_gpus();
             let (cores, mem_total, mem_used, load) = probe_host_metrics();
-            let mut status = RunnerStatus::Online;
-            if let Ok(existing) = state.store.list_runners() {
-                if let Some(prev) = existing.iter().find(|r| r.runner_id == runner_id) {
-                    if matches!(prev.status, RunnerStatus::Cordoned | RunnerStatus::Draining) {
-                        status = prev.status;
-                    }
-                }
-            }
-            let record = RunnerRecord {
+            let mut record = RunnerRecord {
                 runner_id: runner_id.clone(),
                 hostname: "localhost".to_string(),
                 target: target.clone(),
@@ -151,31 +216,36 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
                 max_concurrent_steps: cores.max(4),
                 active_steps: active_steps.load(Ordering::Relaxed),
                 gpus: gpus.clone(),
-                status,
+                status: RunnerStatus::Online,
+                admin_status: None,
                 last_heartbeat_ns: now_ns(),
                 labels: BTreeMap::from([("mode".to_string(), "embedded".to_string())]),
             };
-            let _ = state.store.upsert_runner(&record);
+            let _ = state.store.record_runner_heartbeat(&mut record);
             let _ = state.tick_frontiers();
 
             let (dispatches, stops) = {
                 let mut broker = state.broker.lock().unwrap();
-                let d: Vec<_> = broker
-                    .pending_dispatches
-                    .remove(&runner_id)
-                    .map(|q| q.into_iter().collect())
-                    .unwrap_or_default();
-                let s: Vec<_> = broker
-                    .pending_stops
-                    .remove(&runner_id)
-                    .map(|q| q.into_iter().collect())
-                    .unwrap_or_default();
-                (d, s)
+                broker.drain_for_heartbeat(&runner_id, record.active_steps)
             };
 
             for stop in stops {
-                if let Some(tx) = stop_map.lock().await.remove(&(stop.run_id, stop.step_id)) {
-                    let _ = tx.send(stop.reason);
+                let mut map = stop_map.lock().await;
+                if let Some(att) = stop.attempt {
+                    if let Some(tx) = map.remove(&(stop.run_id, stop.step_id, att)) {
+                        let _ = tx.send(stop.reason);
+                    }
+                } else {
+                    let keys: Vec<(String, String, u32)> = map
+                        .keys()
+                        .filter(|(r, s, _)| *r == stop.run_id && *s == stop.step_id)
+                        .cloned()
+                        .collect();
+                    for k in keys {
+                        if let Some(tx) = map.remove(&k) {
+                            let _ = tx.send(stop.reason.clone());
+                        }
+                    }
                 }
             }
 
@@ -187,7 +257,7 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
                 stop_map
                     .lock()
                     .await
-                    .insert((run_id.clone(), step_id.clone()), stop_tx);
+                    .insert((run_id.clone(), step_id.clone(), attempt), stop_tx);
                 active_steps.fetch_add(1, Ordering::Relaxed);
 
                 let ctx = Arc::new(StepExecContext {
@@ -302,7 +372,10 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
                         }
                     }
                     active_counter.fetch_sub(1, Ordering::Relaxed);
-                    stop_cleanup.lock().await.remove(&(run_id, step_id));
+                    stop_cleanup
+                        .lock()
+                        .await
+                        .remove(&(run_id, step_id, attempt));
                 });
 
                 tokio::spawn(async move {

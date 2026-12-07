@@ -52,6 +52,16 @@ pub struct StepExecContext {
     pub host_gpus: Vec<GpuDevice>,
 }
 
+/// Computes an isolated ephemeral workdir keyed by `(run_id, step_id, attempt)` so overlapping
+/// attempts (e.g. after a false heartbeat reap) never collide on disk.
+pub fn ephemeral_step_workdir(work_root: &Path, run_id: &str, step_id: &str, attempt: u32) -> PathBuf {
+    let safe_step: String = step_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .collect();
+    work_root.join(run_id).join(format!("{safe_step}-a{attempt}"))
+}
+
 /// Executes a single assigned step under OS-native process supervision with direct GPU binding,
 /// edge secret scrubbing, Merkle log framing, readiness probes, and Ed25519 attestation signing.
 pub async fn execute_step(
@@ -84,14 +94,10 @@ pub async fn execute_step(
         }
     };
 
-    // 2. Prepare ephemeral workspace (CoW / clean copy)
-    let safe_step: String = step_id
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
-        .collect();
+    // 2. Prepare ephemeral workspace (CoW / clean copy), isolated per attempt
     let step_workdir = match &assignment.spec.workdir {
         Some(w) => PathBuf::from(w),
-        None => ctx.work_root.join(&run_id).join(&safe_step),
+        None => ephemeral_step_workdir(&ctx.work_root, &run_id, &step_id, attempt),
     };
     let workspace_method = if assignment.spec.workdir.is_some() {
         "explicit-workdir".to_string()
@@ -132,8 +138,8 @@ pub async fn execute_step(
         return Ok(());
     }
 
-    // 5. Bind per-step `rci-notify` IPC socket & dynamic subgraph output path
-    let mut notify_listener = NotifyListener::bind(&run_id, &step_id).await?;
+    // 5. Bind per-step-attempt `rci-notify` IPC socket & dynamic subgraph output path
+    let mut notify_listener = NotifyListener::bind(&run_id, &format!("{step_id}-a{attempt}")).await?;
     let subgraph_out_path = step_workdir.join(".rci_emitted_subgraph.toml");
     let _ = std::fs::remove_file(&subgraph_out_path);
 
@@ -621,4 +627,19 @@ fn resolve_invocation(
 fn sign_manifest(signer: &LedgerSigner, manifest: &StepManifest) -> String {
     let bytes = serde_json::to_vec(manifest).unwrap_or_default();
     signer.sign_bytes(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_step_workdir_isolates_attempts() {
+        let root = Path::new("/var/tmp/rci-work");
+        let a1 = ephemeral_step_workdir(root, "run_1", "build:rust", 1);
+        let a2 = ephemeral_step_workdir(root, "run_1", "build:rust", 2);
+        assert_ne!(a1, a2);
+        assert!(a1.ends_with("run_1/build_rust-a1"));
+        assert!(a2.ends_with("run_1/build_rust-a2"));
+    }
 }
