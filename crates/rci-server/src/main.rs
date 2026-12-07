@@ -185,6 +185,8 @@ fn spawn_heartbeat_monitor(state: Arc<ServerState>, timeout_secs: u64) {
     });
 }
 
+type StepStopMap = Arc<Mutex<HashMap<(String, String, u32), oneshot::Sender<String>>>>;
+
 /// Optional embedded host runner loop so single-machine self-hosted installations work out of the box.
 fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf>) {
     tokio::spawn(async move {
@@ -192,24 +194,14 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
         let runner_id = new_runner_id(&target.os, &target.arch, "embedded");
         let caps = detect_host_supervision_caps();
         let active_steps = Arc::new(AtomicU32::new(0));
-        let stop_map: Arc<Mutex<HashMap<(String, String, u32), oneshot::Sender<String>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let stop_map: StepStopMap = Arc::new(Mutex::new(HashMap::new()));
         let work_dir = state.data_dir.join("work");
         let _ = std::fs::create_dir_all(&work_dir);
 
         loop {
             let gpus = discover_gpus();
             let (cores, mem_total, mem_used, load) = probe_host_metrics();
-            let mut status = RunnerStatus::Online;
-            let mut admin_status = None;
-            if let Ok(existing) = state.store.list_runners()
-                && let Some(prev) = existing.iter().find(|r| r.runner_id == runner_id)
-                && let Some(admin) = prev.effective_admin_status()
-            {
-                status = admin;
-                admin_status = Some(admin);
-            }
-            let record = RunnerRecord {
+            let mut record = RunnerRecord {
                 runner_id: runner_id.clone(),
                 hostname: "localhost".to_string(),
                 target: target.clone(),
@@ -224,27 +216,17 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
                 max_concurrent_steps: cores.max(4),
                 active_steps: active_steps.load(Ordering::Relaxed),
                 gpus: gpus.clone(),
-                status,
-                admin_status,
+                status: RunnerStatus::Online,
+                admin_status: None,
                 last_heartbeat_ns: now_ns(),
                 labels: BTreeMap::from([("mode".to_string(), "embedded".to_string())]),
             };
-            let _ = state.store.upsert_runner(&record);
+            let _ = state.store.record_runner_heartbeat(&mut record);
             let _ = state.tick_frontiers();
 
             let (dispatches, stops) = {
                 let mut broker = state.broker.lock().unwrap();
-                let d: Vec<_> = broker
-                    .pending_dispatches
-                    .remove(&runner_id)
-                    .map(|q| q.into_iter().collect())
-                    .unwrap_or_default();
-                let s: Vec<_> = broker
-                    .pending_stops
-                    .remove(&runner_id)
-                    .map(|q| q.into_iter().collect())
-                    .unwrap_or_default();
-                (d, s)
+                broker.drain_for_heartbeat(&runner_id, record.active_steps)
             };
 
             for stop in stops {

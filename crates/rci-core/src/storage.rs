@@ -757,11 +757,18 @@ impl SqliteStore {
     }
 
     pub fn update_runner_status(&self, runner_id: &str, status: RunnerStatus) -> Result<RunnerRecord> {
-        let mut runners = self.list_runners()?;
-        let runner = runners
-            .iter_mut()
-            .find(|r| r.runner_id == runner_id)
-            .ok_or_else(|| RciError::NotFound(format!("runner {runner_id}")))?;
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT record_json FROM runners WHERE runner_id = ?1",
+                params![runner_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| RciError::Storage(e.to_string()))?;
+        let json = existing.ok_or_else(|| RciError::NotFound(format!("runner {runner_id}")))?;
+        let mut runner: RunnerRecord =
+            serde_json::from_str(&json).map_err(|e| RciError::Storage(e.to_string()))?;
         match status {
             RunnerStatus::Cordoned | RunnerStatus::Draining => {
                 runner.admin_status = Some(status);
@@ -785,9 +792,66 @@ impl SqliteStore {
                 runner.status = RunnerStatus::Offline;
             }
         }
-        let cloned = runner.clone();
-        self.upsert_runner(&cloned)?;
-        Ok(cloned)
+        let updated_json =
+            serde_json::to_string(&runner).map_err(|e| RciError::Storage(e.to_string()))?;
+        let status_str = serde_json::to_string(&runner.status)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        conn.execute(
+            "UPDATE runners SET record_json = ?1, status = ?2, last_heartbeat_ns = ?3 WHERE runner_id = ?4",
+            params![
+                updated_json,
+                status_str,
+                runner.last_heartbeat_ns as i64,
+                runner.runner_id
+            ],
+        )
+        .map_err(|e| RciError::Storage(e.to_string()))?;
+        Ok(runner)
+    }
+
+    /// Atomically records a runner heartbeat while preserving any persisted operator/scaler
+    /// administrative status (`Cordoned` or `Draining`) under a single database lock.
+    ///
+    /// Returns `Ok(true)` if the runner transitioned back from `Offline`.
+    pub fn record_runner_heartbeat(&self, runner: &mut RunnerRecord) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT record_json FROM runners WHERE runner_id = ?1",
+                params![runner.runner_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| RciError::Storage(e.to_string()))?;
+
+        let mut recovered_from_offline = false;
+        if let Some(prev_json) = existing
+            && let Ok(prev) = serde_json::from_str::<RunnerRecord>(&prev_json)
+        {
+            if let Some(admin) = prev.effective_admin_status() {
+                runner.status = admin;
+                runner.admin_status = Some(admin);
+            }
+            if prev.status == RunnerStatus::Offline {
+                recovered_from_offline = true;
+            }
+        }
+
+        let json = serde_json::to_string(runner).map_err(|e| RciError::Storage(e.to_string()))?;
+        let status = serde_json::to_string(&runner.status)
+            .unwrap_or_default()
+            .trim_matches('"')
+            .to_string();
+        conn.execute(
+            "INSERT INTO runners (runner_id, record_json, status, last_heartbeat_ns)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(runner_id) DO UPDATE SET record_json = excluded.record_json, status = excluded.status, last_heartbeat_ns = excluded.last_heartbeat_ns",
+            params![runner.runner_id, json, status, runner.last_heartbeat_ns as i64],
+        )
+        .map_err(|e| RciError::Storage(e.to_string()))?;
+        Ok(recovered_from_offline)
     }
 
     pub fn delete_runner(&self, runner_id: &str) -> Result<bool> {

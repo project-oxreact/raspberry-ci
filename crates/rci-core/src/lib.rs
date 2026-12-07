@@ -1316,4 +1316,53 @@ mod tests {
             Some("rn_linux_x86_64_a")
         );
     }
+
+    #[test]
+    fn record_runner_heartbeat_atomically_preserves_admin_status_and_detects_offline_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("rci.db")).unwrap();
+
+        let mut r = make_runner("rn_linux_x86_64_hb", "linux", "x86_64", vec![]);
+        r.last_heartbeat_ns = 100;
+        assert!(!store.record_runner_heartbeat(&mut r).unwrap());
+        assert_eq!(r.status, RunnerStatus::Online);
+        assert_eq!(r.admin_status, None);
+
+        // Operator cordons runner
+        let cordoned = store
+            .update_runner_status("rn_linux_x86_64_hb", RunnerStatus::Cordoned)
+            .unwrap();
+        assert_eq!(cordoned.status, RunnerStatus::Cordoned);
+        assert_eq!(cordoned.admin_status, Some(RunnerStatus::Cordoned));
+
+        // Incoming heartbeat claims Online (no admin_status) -> Cordoned is preserved atomically
+        let mut hb = make_runner("rn_linux_x86_64_hb", "linux", "x86_64", vec![]);
+        hb.last_heartbeat_ns = 200;
+        assert!(!store.record_runner_heartbeat(&mut hb).unwrap());
+        assert_eq!(hb.status, RunnerStatus::Cordoned);
+        assert_eq!(hb.admin_status, Some(RunnerStatus::Cordoned));
+
+        // Runner reaped to Offline -> next heartbeat reports recovered_from_offline == true and stays Cordoned
+        let off = store
+            .update_runner_status("rn_linux_x86_64_hb", RunnerStatus::Offline)
+            .unwrap();
+        assert_eq!(off.status, RunnerStatus::Offline);
+        assert_eq!(off.admin_status, Some(RunnerStatus::Cordoned));
+
+        let mut hb2 = make_runner("rn_linux_x86_64_hb", "linux", "x86_64", vec![]);
+        hb2.last_heartbeat_ns = 300;
+        assert!(store.record_runner_heartbeat(&mut hb2).unwrap());
+        assert_eq!(hb2.status, RunnerStatus::Cordoned);
+        assert_eq!(hb2.admin_status, Some(RunnerStatus::Cordoned));
+
+        // Operator uncordons -> next heartbeat stays Online with admin_status == None
+        store
+            .update_runner_status("rn_linux_x86_64_hb", RunnerStatus::Online)
+            .unwrap();
+        let mut hb3 = make_runner("rn_linux_x86_64_hb", "linux", "x86_64", vec![]);
+        hb3.last_heartbeat_ns = 400;
+        assert!(!store.record_runner_heartbeat(&mut hb3).unwrap());
+        assert_eq!(hb3.status, RunnerStatus::Online);
+        assert_eq!(hb3.admin_status, None);
+    }
 }

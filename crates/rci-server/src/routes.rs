@@ -765,24 +765,13 @@ async fn broker_heartbeat(
     let now = now_ns();
     req.runner.last_heartbeat_ns = now;
 
-    // Preserve operator cordon/drain admin status even across Offline reaps,
+    // Atomically preserve operator cordon/drain admin status even across Offline reaps,
     // and audit recovery if a previously offline runner resumes heartbeats.
-    let mut recovered_from_offline = false;
-    if let Ok(existing) = state.store.list_runners()
-        && let Some(prev) = existing.iter().find(|r| r.runner_id == req.runner.runner_id)
-    {
-        if let Some(admin) = prev.effective_admin_status() {
-            req.runner.status = admin;
-            req.runner.admin_status = Some(admin);
-        }
-        if prev.status == RunnerStatus::Offline {
-            recovered_from_offline = true;
-        }
-    }
     let runner_id = req.runner.runner_id.clone();
-    if let Err(e) = state.store.upsert_runner(&req.runner) {
-        return err_response(StatusCode::INTERNAL_SERVER_ERROR, e);
-    }
+    let recovered_from_offline = match state.store.record_runner_heartbeat(&mut req.runner) {
+        Ok(recovered) => recovered,
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
     if recovered_from_offline {
         let _ = state.store.append_audit_event(
             &state.signer,

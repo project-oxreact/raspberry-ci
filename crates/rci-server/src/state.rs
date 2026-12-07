@@ -416,29 +416,27 @@ impl ServerState {
         )?;
 
         // Splice emitted subgraph before processing terminal event if present
-        if let Some(sub_toml) = &report.emitted_subgraph_toml {
-            if let Ok((sub, digest)) = SubgraphSpec::parse_toml(sub_toml) {
-                if let Ok(sub_out) =
-                    active
-                        .graph
-                        .splice_subgraph(&report.step_id, &sub, &digest, &mut runners, now)
-                {
-                    self.store.append_audit_event(
-                        &self.signer,
-                        &report.run_id,
-                        Some(report.step_id.clone()),
-                        "GraphMutated",
-                        now,
-                        actor,
-                        serde_json::json!({
-                            "toml_digest": digest,
-                            "added_steps": sub.steps.keys().collect::<Vec<_>>(),
-                        }),
-                    )?;
-                    self.record_decisions(&report.run_id, sub_out.decisions)?;
-                    self.enqueue_actions(&active.graph, &active.pipeline_env, sub_out.actions)?;
-                }
-            }
+        if let Some(sub_toml) = &report.emitted_subgraph_toml
+            && let Ok((sub, digest)) = SubgraphSpec::parse_toml(sub_toml)
+            && let Ok(sub_out) =
+                active
+                    .graph
+                    .splice_subgraph(&report.step_id, &sub, &digest, &mut runners, now)
+        {
+            self.store.append_audit_event(
+                &self.signer,
+                &report.run_id,
+                Some(report.step_id.clone()),
+                "GraphMutated",
+                now,
+                actor,
+                serde_json::json!({
+                    "toml_digest": digest,
+                    "added_steps": sub.steps.keys().collect::<Vec<_>>(),
+                }),
+            )?;
+            self.record_decisions(&report.run_id, sub_out.decisions)?;
+            self.enqueue_actions(&active.graph, &active.pipeline_env, sub_out.actions)?;
         }
 
         if let NodeEvent::Succeeded { duration_ms, .. } | NodeEvent::Failed { duration_ms, .. } =
@@ -1987,7 +1985,7 @@ mod tests {
         let r = test_runner("rn_linux_x86_64_live", "linux", "x86_64", now);
         state.store.upsert_runner(&r).unwrap();
 
-        let before = snapshot_active_steps(&[r.clone()]);
+        let before = snapshot_active_steps(std::slice::from_ref(&r));
         // Concurrent operator cordon happens in SQLite while a handler holds a stale RunnerRecord snapshot
         state
             .store

@@ -428,11 +428,13 @@ impl<P: CapacityProvider, C: Clock> ElasticScaler<P, C> {
                 break;
             }
             let est_vcpus = self.config.max_vcpus_for_target(&target);
-            let remaining_vcpu_slots = if est_vcpus == 0 {
-                remaining_cap
-            } else {
-                (self.config.max_vcpus.saturating_sub(used_vcpus) / est_vcpus) as usize
-            };
+            let remaining_vcpu_slots = self
+                .config
+                .max_vcpus
+                .saturating_sub(used_vcpus)
+                .checked_div(est_vcpus)
+                .map(|v| v as usize)
+                .unwrap_or(remaining_cap);
             let to_launch = needed.min(remaining_cap).min(remaining_vcpu_slots);
             if to_launch == 0 {
                 continue;
