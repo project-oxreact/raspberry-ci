@@ -1,0 +1,9 @@
+{
+  "BudgetName": "rci-elastic-monthly-cost",
+  "BudgetType": "COST",
+  "TimeUnit": "MONTHLY",
+  "BudgetLimit": {
+    "Amount": "30",
+    "Unit": "USD"
+  }
+}
