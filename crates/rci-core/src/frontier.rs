@@ -130,6 +130,8 @@ pub struct RunNode {
     pub est_duration_ms: u64,
     pub fifo_seq: u64,
     pub attempt: u32,
+    #[serde(default)]
+    pub infra_requeues: u32,
     pub waiting_reason: Option<String>,
     pub assigned_runner: Option<String>,
     pub assigned_gpus: Vec<String>,
@@ -298,6 +300,7 @@ impl RunGraph {
                     est_duration_ms: est,
                     fifo_seq: 0,
                     attempt: 0,
+                    infra_requeues: 0,
                     waiting_reason: None,
                     assigned_runner: None,
                     assigned_gpus: vec![],
@@ -402,11 +405,21 @@ impl RunGraph {
         let seq = self.next_fifo_seq;
         self.next_fifo_seq += 1;
         if let Some(node) = self.nodes.get_mut(node_id) {
-            if node.state == NodeState::Pending || node.state == NodeState::Dispatched || node.state == NodeState::Failed {
+            if matches!(
+                node.state,
+                NodeState::Pending
+                    | NodeState::Dispatched
+                    | NodeState::Running
+                    | NodeState::Ready
+                    | NodeState::Stopping
+                    | NodeState::Failed
+            ) {
                 node.state = NodeState::Frontier;
                 node.fifo_seq = seq;
                 node.entered_frontier_ns = Some(now_ns);
                 node.waiting_reason = None;
+                node.assigned_runner = None;
+                node.assigned_gpus.clear();
                 node.trace.push(TraceEntry {
                     timestamp_ns: now_ns,
                     state: NodeState::Frontier,
@@ -592,11 +605,25 @@ impl RunGraph {
                 });
             }
             NodeEvent::RunnerLost { reason } => {
-                let can_retry = {
+                let (prev_state, effective_attempts, max_retries) = {
                     let node = self.nodes.get(node_id).unwrap();
-                    node.attempt <= node.spec.retries
+                    (
+                        node.state,
+                        node.attempt.saturating_sub(node.infra_requeues),
+                        node.spec.retries,
+                    )
                 };
-                if can_retry {
+                if prev_state == NodeState::Dispatched {
+                    // Step never started on the dead runner: re-queue without burning user retries.
+                    self.nodes.get_mut(node_id).unwrap().infra_requeues += 1;
+                    self.admit_to_frontier(
+                        node_id,
+                        now_ns,
+                        &format!("runner lost before step started ({reason}); re-queued"),
+                        &mut decisions,
+                    );
+                    requeued_for_retry = true;
+                } else if effective_attempts <= max_retries {
                     self.admit_to_frontier(
                         node_id,
                         now_ns,
@@ -664,7 +691,8 @@ impl RunGraph {
             } => {
                 let (can_retry, group_name) = {
                     let node = self.nodes.get(node_id).unwrap();
-                    (node.attempt <= node.spec.retries, node.spec.group.clone())
+                    let effective_attempts = node.attempt.saturating_sub(node.infra_requeues);
+                    (effective_attempts <= node.spec.retries, node.spec.group.clone())
                 };
                 if can_retry && group_name.is_none() {
                     self.admit_to_frontier(
@@ -748,7 +776,9 @@ impl RunGraph {
                     }
                     (
                         EdgeKind::Require | EdgeKind::Milestone(_),
-                        NodeEvent::Failed { .. } | NodeEvent::Cancelled { .. },
+                        NodeEvent::Failed { .. }
+                        | NodeEvent::Cancelled { .. }
+                        | NodeEvent::RunnerLost { .. },
                     ) => {
                         self.edges[edge_idx].already_relaxed = true;
                         self.prune_subgraph(&target, node_id, now_ns, &mut decisions);
@@ -770,6 +800,17 @@ impl RunGraph {
                             &mut decisions,
                         );
                     }
+                    (EdgeKind::Want, NodeEvent::RunnerLost { reason }) => {
+                        self.relax_edge(
+                            edge_idx,
+                            Some(DegradedReason {
+                                upstream: node_id.to_string(),
+                                detail: format!("soft dependency runner lost: {reason}"),
+                            }),
+                            now_ns,
+                            &mut decisions,
+                        );
+                    }
                     (EdgeKind::Want, NodeEvent::Cancelled { reason }) => {
                         self.relax_edge(
                             edge_idx,
@@ -785,7 +826,8 @@ impl RunGraph {
                         EdgeKind::OrderOnly,
                         NodeEvent::Succeeded { .. }
                         | NodeEvent::Failed { .. }
-                        | NodeEvent::Cancelled { .. },
+                        | NodeEvent::Cancelled { .. }
+                        | NodeEvent::RunnerLost { .. },
                     ) => {
                         self.relax_edge(edge_idx, None, now_ns, &mut decisions);
                     }
@@ -854,6 +896,7 @@ impl RunGraph {
                     est_duration_ms: est,
                     fifo_seq: 0,
                     attempt: 0,
+                    infra_requeues: 0,
                     waiting_reason: None,
                     assigned_runner: None,
                     assigned_gpus: vec![],

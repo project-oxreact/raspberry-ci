@@ -49,6 +49,9 @@ enum Commands {
         embedded_runner: bool,
         #[arg(long)]
         base_workspace: Option<PathBuf>,
+        /// Mark a runner offline if no heartbeat is received within this many seconds.
+        #[arg(long, env = "RCI_HEARTBEAT_TIMEOUT_SECS", default_value_t = 60)]
+        heartbeat_timeout_secs: u64,
     },
     /// Generate a fresh one-time runner enrollment token.
     Token {
@@ -90,11 +93,13 @@ async fn main() -> Result<()> {
             bind,
             embedded_runner,
             base_workspace,
+            heartbeat_timeout_secs,
         } => {
             let state = ServerState::load(&cli.data_dir, cli.passphrase.as_deref())?;
             if embedded_runner {
                 spawn_embedded_runner(state.clone(), base_workspace);
             }
+            spawn_heartbeat_monitor(state.clone(), heartbeat_timeout_secs);
 
             let app = build_router(state.clone());
             let addr: SocketAddr = bind.parse()?;
@@ -103,6 +108,7 @@ async fn main() -> Result<()> {
                 data_dir = %cli.data_dir.display(),
                 ledger_pubkey = %state.signer.pubkey_hex(),
                 embedded_runner,
+                heartbeat_timeout_secs,
                 "Raspberry CI control plane listening"
             );
             let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -111,6 +117,27 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Periodically marks runners offline when heartbeats stop and recovers their steps.
+fn spawn_heartbeat_monitor(state: Arc<ServerState>, timeout_secs: u64) {
+    let timeout_ns = timeout_secs.saturating_mul(1_000_000_000);
+    let interval = Duration::from_secs((timeout_secs / 4).clamp(1, 5));
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        loop {
+            ticker.tick().await;
+            match state.reap_stale_runners(now_ns(), timeout_ns) {
+                Ok(reaped) if !reaped.is_empty() => {
+                    tracing::warn!(runners = ?reaped, timeout_secs, "marked stale runners offline");
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::error!(error = %e, "heartbeat monitor tick failed");
+                }
+            }
+        }
+    });
 }
 
 /// Optional embedded host runner loop so single-machine self-hosted installations work out of the box.

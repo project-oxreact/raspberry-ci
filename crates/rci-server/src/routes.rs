@@ -8,7 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use rci_core::cas::CasStore;
 use rci_core::diff::diff_runs;
@@ -59,6 +59,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         // 6-Target & GPU Fleet Console
         .route("/v1/fleet/runners", get(list_fleet))
         .route("/v1/fleet/tokens", post(create_enrollment_token))
+        .route("/v1/fleet/runners/{id}", delete(remove_runner))
         .route("/v1/fleet/runners/{id}/cordon", post(cordon_runner))
         .route("/v1/fleet/runners/{id}/drain", post(drain_runner))
         .route("/v1/fleet/runners/{id}/uncordon", post(uncordon_runner))
@@ -676,6 +677,32 @@ async fn uncordon_runner(
     }
 }
 
+async fn remove_runner(
+    State(state): State<Arc<ServerState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Ok(runners) = state.store.list_runners()
+        && let Some(existing) = runners.iter().find(|r| r.runner_id == id)
+        && existing.status == RunnerStatus::Online
+        && existing.active_steps > 0
+    {
+        return err_response(
+            StatusCode::CONFLICT,
+            format!("runner `{id}` is online with active steps; cordon/drain first"),
+        );
+    }
+    match state.remove_runner_audited(
+        &id,
+        ActorKind::Operator,
+        "operator",
+        Some("removed via fleet API".to_string()),
+    ) {
+        Ok(true) => Json(serde_json::json!({ "removed": true, "runner_id": id })).into_response(),
+        Ok(false) => err_response(StatusCode::NOT_FOUND, format!("runner `{id}` not found")),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 // --- Runner Broker Endpoints ---
 
 async fn broker_enroll(
@@ -734,17 +761,43 @@ async fn broker_heartbeat(
     State(state): State<Arc<ServerState>>,
     Json(mut req): Json<RunnerHeartbeatRequest>,
 ) -> Response {
-    // Preserve operator cordon/drain status if runner already registered
-    if let Ok(existing) = state.store.list_runners() {
-        if let Some(prev) = existing.iter().find(|r| r.runner_id == req.runner.runner_id) {
-            if matches!(prev.status, RunnerStatus::Cordoned | RunnerStatus::Draining) {
-                req.runner.status = prev.status;
-            }
+    let now = now_ns();
+    req.runner.last_heartbeat_ns = now;
+
+    // Preserve operator cordon/drain status if runner already registered,
+    // and audit recovery if a previously offline runner resumes heartbeats.
+    let mut recovered_from_offline = false;
+    if let Ok(existing) = state.store.list_runners()
+        && let Some(prev) = existing.iter().find(|r| r.runner_id == req.runner.runner_id)
+    {
+        if matches!(prev.status, RunnerStatus::Cordoned | RunnerStatus::Draining) {
+            req.runner.status = prev.status;
+        } else if prev.status == RunnerStatus::Offline {
+            recovered_from_offline = true;
         }
     }
     let runner_id = req.runner.runner_id.clone();
     if let Err(e) = state.store.upsert_runner(&req.runner) {
         return err_response(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    if recovered_from_offline {
+        let _ = state.store.append_audit_event(
+            &state.signer,
+            "_system",
+            None,
+            "FleetRunnerStatusChanged",
+            now,
+            Actor {
+                kind: ActorKind::Runner,
+                id: runner_id.clone(),
+                cert_fingerprint: Some(req.runner.cert_fingerprint.clone()),
+            },
+            serde_json::json!({
+                "runner_id": runner_id,
+                "status": req.runner.status,
+                "reason": "heartbeat resumed",
+            }),
+        );
     }
     let _ = state.tick_frontiers();
 

@@ -6,7 +6,9 @@ use anyhow::Result;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use rci_core::cas::LocalCas;
-use rci_core::frontier::{FrontierSnapshot, NodeEvent, RunGraph, SchedulerAction, SchedulerDecision};
+use rci_core::frontier::{
+    FrontierSnapshot, NodeEvent, NodeState, RunGraph, SchedulerAction, SchedulerDecision,
+};
 use rci_core::gpu::{GpuSlotLease, RunnerRecord, RunnerStatus};
 use rci_core::ledger::{Actor, ActorKind, LedgerSigner};
 use rci_core::pipeline::{PipelineSpec, SubgraphSpec, sha256_hex};
@@ -220,6 +222,33 @@ impl ServerState {
             cert_fingerprint: Some(report.cert_fingerprint.clone()),
         };
 
+        let mut runners = self.store.list_runners()?;
+        let mut active_runs = self.active_runs.lock().unwrap();
+        let active = active_runs
+            .get_mut(&report.run_id)
+            .ok_or_else(|| anyhow::anyhow!("run `{}` is not active", report.run_id))?;
+
+        // Reject/ignore stale reports from a runner or attempt that has already been superseded.
+        if let Some(node) = active.graph.nodes.get(&report.step_id) {
+            let stale_attempt = report.attempt != 0 && node.attempt != report.attempt;
+            let wrong_runner = node
+                .assigned_runner
+                .as_deref()
+                .is_some_and(|r| r != report.runner_id.as_str());
+            if node.state.is_terminal() || stale_attempt || wrong_runner {
+                tracing::debug!(
+                    run_id = %report.run_id,
+                    step_id = %report.step_id,
+                    report_runner = %report.runner_id,
+                    report_attempt = report.attempt,
+                    current_attempt = node.attempt,
+                    current_runner = ?node.assigned_runner,
+                    "ignoring stale runner step event"
+                );
+                return Ok(active.graph.snapshot());
+            }
+        }
+
         if let Some(manifest) = &report.manifest {
             self.store.upsert_step_manifest(manifest)?;
         }
@@ -260,12 +289,6 @@ impl ServerState {
             actor.clone(),
             payload,
         )?;
-
-        let mut runners = self.store.list_runners()?;
-        let mut active_runs = self.active_runs.lock().unwrap();
-        let active = active_runs
-            .get_mut(&report.run_id)
-            .ok_or_else(|| anyhow::anyhow!("run `{}` is not active", report.run_id))?;
 
         // Splice emitted subgraph before processing terminal event if present
         if let Some(sub_toml) = &report.emitted_subgraph_toml {
@@ -566,6 +589,180 @@ impl ServerState {
         )?;
         Ok(updated)
     }
+
+    /// Marks runners whose heartbeats have stopped for longer than `timeout_ns` as `Offline`,
+    /// drops any unpolled dispatches for them, re-queues steps dispatched to them that never
+    /// started, and retries or fails steps that were actively running on them.
+    pub fn reap_stale_runners(&self, now_ns: u64, timeout_ns: u64) -> Result<Vec<String>> {
+        let mut runners = self.store.list_runners()?;
+        let mut marked_offline = Vec::new();
+
+        for runner in &mut runners {
+            if runner.status == RunnerStatus::Offline {
+                continue;
+            }
+            if now_ns.saturating_sub(runner.last_heartbeat_ns) > timeout_ns {
+                runner.status = RunnerStatus::Offline;
+                runner.active_steps = 0;
+                self.store.upsert_runner(runner)?;
+                self.store.append_audit_event(
+                    &self.signer,
+                    "_system",
+                    None,
+                    "FleetRunnerStatusChanged",
+                    now_ns,
+                    Actor {
+                        kind: ActorKind::Server,
+                        id: "heartbeat-monitor".to_string(),
+                        cert_fingerprint: None,
+                    },
+                    serde_json::json!({
+                        "runner_id": runner.runner_id,
+                        "status": RunnerStatus::Offline,
+                        "reason": "heartbeat timeout",
+                        "last_heartbeat_ns": runner.last_heartbeat_ns,
+                        "timeout_ns": timeout_ns,
+                    }),
+                )?;
+                marked_offline.push(runner.runner_id.clone());
+            }
+        }
+
+        if marked_offline.is_empty() {
+            return Ok(marked_offline);
+        }
+
+        // Drop unpolled dispatches/stops targeted at now-offline runners
+        {
+            let mut broker = self.broker.lock().unwrap();
+            for rid in &marked_offline {
+                broker.pending_dispatches.remove(rid);
+                broker.pending_stops.remove(rid);
+            }
+        }
+
+        let mut active_runs = self.active_runs.lock().unwrap();
+        for (run_id, active) in active_runs.iter_mut() {
+            if active.graph.is_finished() {
+                continue;
+            }
+            let affected: Vec<(String, String)> = active
+                .graph
+                .nodes
+                .values()
+                .filter_map(|n| {
+                    let assigned = n.assigned_runner.as_ref()?;
+                    if marked_offline.contains(assigned)
+                        && matches!(
+                            n.state,
+                            NodeState::Dispatched
+                                | NodeState::Running
+                                | NodeState::Ready
+                                | NodeState::Stopping
+                        )
+                    {
+                        Some((n.id.clone(), assigned.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if affected.is_empty() {
+                continue;
+            }
+
+            for (step_id, lost_runner_id) in affected {
+                let reason = format!("runner `{lost_runner_id}` missed heartbeats");
+                self.store.append_audit_event(
+                    &self.signer,
+                    run_id,
+                    Some(step_id.clone()),
+                    "RunnerLost",
+                    now_ns,
+                    Actor {
+                        kind: ActorKind::Server,
+                        id: "heartbeat-monitor".to_string(),
+                        cert_fingerprint: None,
+                    },
+                    serde_json::json!({
+                        "runner_id": lost_runner_id,
+                        "reason": reason,
+                    }),
+                )?;
+
+                let out = active.graph.on_node_event(
+                    &step_id,
+                    NodeEvent::RunnerLost { reason },
+                    &mut runners,
+                    now_ns,
+                )?;
+                self.record_decisions(run_id, out.decisions)?;
+                self.enqueue_actions(&active.graph, &active.pipeline_env, out.actions)?;
+            }
+
+            let snap = active.graph.snapshot();
+            let finished_at = if snap.is_finished { Some(now_ns) } else { None };
+            self.store.update_run_snapshot(run_id, &snap, finished_at)?;
+            if snap.is_finished {
+                self.store.append_audit_event(
+                    &self.signer,
+                    run_id,
+                    None,
+                    "RunFinished",
+                    now_ns,
+                    Actor {
+                        kind: ActorKind::Server,
+                        id: "rci-server".to_string(),
+                        cert_fingerprint: None,
+                    },
+                    serde_json::json!({ "status": snap.status }),
+                )?;
+            }
+            let _ = self.frontier_tx.send(snap);
+        }
+
+        for r in &runners {
+            let _ = self.store.upsert_runner(r);
+        }
+
+        Ok(marked_offline)
+    }
+
+    /// Removes a terminated/offline ephemeral runner from the fleet table while preserving audit history.
+    pub fn remove_runner_audited(
+        &self,
+        runner_id: &str,
+        actor_kind: ActorKind,
+        actor_id: &str,
+        reason: Option<String>,
+    ) -> Result<bool> {
+        let removed = self.store.delete_runner(runner_id)?;
+        {
+            let mut broker = self.broker.lock().unwrap();
+            broker.pending_dispatches.remove(runner_id);
+            broker.pending_stops.remove(runner_id);
+        }
+        if removed {
+            self.store.append_audit_event(
+                &self.signer,
+                "_system",
+                None,
+                "FleetRunnerRemoved",
+                now_ns(),
+                Actor {
+                    kind: actor_kind,
+                    id: actor_id.to_string(),
+                    cert_fingerprint: None,
+                },
+                serde_json::json!({
+                    "runner_id": runner_id,
+                    "reason": reason,
+                }),
+            )?;
+        }
+        Ok(removed)
+    }
 }
 
 pub fn mint_enrollment_token(store: &SqliteStore, ttl_secs: u64) -> Result<String> {
@@ -577,4 +774,252 @@ pub fn mint_enrollment_token(store: &SqliteStore, ttl_secs: u64) -> Result<Strin
     let exp = now.saturating_add(ttl_secs.saturating_mul(1_000_000_000));
     store.insert_enrollment_token(&token_hash, now, exp)?;
     Ok(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rci_core::pipeline::TargetTuple;
+    use rci_core::storage::AuditQuery;
+
+    fn test_runner(id: &str, os: &str, arch: &str, last_hb_ns: u64) -> RunnerRecord {
+        RunnerRecord {
+            runner_id: id.to_string(),
+            hostname: id.to_string(),
+            target: TargetTuple {
+                os: os.to_string(),
+                arch: arch.to_string(),
+            },
+            cert_fingerprint: "sha256:test".to_string(),
+            pubkey_hex: "00".repeat(32),
+            supervision_driver: "cgroups-v2".to_string(),
+            workspace_fs: "ext4".to_string(),
+            cpu_cores: 8,
+            memory_total_bytes: 16 * 1024 * 1024 * 1024,
+            memory_used_bytes: 2 * 1024 * 1024 * 1024,
+            load_avg_1m: 0.1,
+            max_concurrent_steps: 1,
+            active_steps: 0,
+            gpus: vec![],
+            status: RunnerStatus::Online,
+            last_heartbeat_ns: last_hb_ns,
+            labels: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn reap_stale_runner_requeues_dispatched_step_without_burning_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+
+        let t0: u64 = 1_000_000_000_000;
+        let timeout_ns: u64 = 60 * 1_000_000_000;
+
+        // Register runner A (will die) and runner B (healthy, arrives after A dies)
+        let runner_a = test_runner("rn_linux_x86_64_dead", "linux", "x86_64", t0);
+        state.store.upsert_runner(&runner_a).unwrap();
+
+        // Pipeline with retries = 0
+        let toml = r#"
+            [pipeline]
+            name = "requeue-dispatched"
+            schema_version = 1
+
+            [step.build]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["cargo", "build"]
+            retries = 0
+        "#;
+        let (run_id, _, _, snap) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+        assert_eq!(snap.nodes["build"].state, NodeState::Dispatched);
+        assert_eq!(
+            snap.nodes["build"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_dead")
+        );
+        assert_eq!(snap.nodes["build"].attempt, 1);
+
+        // Bring healthy runner B online right before reap
+        let t1 = t0 + timeout_ns + 5_000_000_000;
+        let runner_b = test_runner("rn_linux_x86_64_alive", "linux", "x86_64", t1);
+        state.store.upsert_runner(&runner_b).unwrap();
+
+        // Reap stale runners: A is marked Offline, its unpolled dispatch is cleared,
+        // and `build` (never started) is re-queued and immediately dispatched to B.
+        let reaped = state.reap_stale_runners(t1, timeout_ns).unwrap();
+        assert_eq!(reaped, vec!["rn_linux_x86_64_dead".to_string()]);
+
+        let runners = state.store.list_runners().unwrap();
+        let dead = runners
+            .iter()
+            .find(|r| r.runner_id == "rn_linux_x86_64_dead")
+            .unwrap();
+        assert_eq!(dead.status, RunnerStatus::Offline);
+        assert_eq!(dead.active_steps, 0);
+
+        // Dead runner's broker queue must be empty; healthy runner B has the dispatch
+        {
+            let broker = state.broker.lock().unwrap();
+            assert!(!broker.pending_dispatches.contains_key("rn_linux_x86_64_dead"));
+            assert_eq!(
+                broker
+                    .pending_dispatches
+                    .get("rn_linux_x86_64_alive")
+                    .map(|q| q.len()),
+                Some(1)
+            );
+        }
+
+        let updated = state.store.get_run_snapshot(&run_id).unwrap();
+        assert_eq!(updated.nodes["build"].state, NodeState::Dispatched);
+        assert_eq!(
+            updated.nodes["build"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_alive")
+        );
+        assert_eq!(updated.nodes["build"].infra_requeues, 1);
+        assert_eq!(updated.nodes["build"].attempt, 2);
+    }
+
+    #[test]
+    fn reap_stale_runner_fails_or_retries_running_steps_per_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+
+        let t0: u64 = 1_000_000_000_000;
+        let timeout_ns: u64 = 60 * 1_000_000_000;
+
+        let mut runner_a = test_runner("rn_linux_x86_64_a", "linux", "x86_64", t0);
+        runner_a.max_concurrent_steps = 2;
+        state.store.upsert_runner(&runner_a).unwrap();
+
+        let toml = r#"
+            [pipeline]
+            name = "running-recovery"
+            schema_version = 1
+
+            [step.no-retry]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["false"]
+            retries = 0
+
+            [step.downstream-hard]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            [step.downstream-hard.dependencies]
+            requires = ["no-retry"]
+
+            [step.with-retry]
+            target = { os = "linux", arch = "x86_64" }
+            exec = ["true"]
+            retries = 1
+        "#;
+        let (run_id, _, _, _) = state
+            .create_run(toml, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        // Mark both steps as Started on runner A
+        for step_id in ["no-retry", "with-retry"] {
+            state
+                .handle_runner_event(RunnerStepEventReport {
+                    runner_id: "rn_linux_x86_64_a".to_string(),
+                    cert_fingerprint: "sha256:test".to_string(),
+                    run_id: run_id.clone(),
+                    step_id: step_id.to_string(),
+                    attempt: 1,
+                    event: NodeEvent::Started,
+                    manifest: None,
+                    gpu_binding: None,
+                    emitted_subgraph_toml: None,
+                    signature: String::new(),
+                })
+                .unwrap();
+        }
+
+        // Bring healthy runner B online, then expire runner A
+        let t1 = t0 + timeout_ns + 1_000_000_000;
+        let runner_b = test_runner("rn_linux_x86_64_b", "linux", "x86_64", t1);
+        state.store.upsert_runner(&runner_b).unwrap();
+
+        let reaped = state.reap_stale_runners(t1, timeout_ns).unwrap();
+        assert_eq!(reaped, vec!["rn_linux_x86_64_a".to_string()]);
+
+        let snap = state.store.get_run_snapshot(&run_id).unwrap();
+        // `no-retry` failed and pruned `downstream-hard`
+        assert_eq!(snap.nodes["no-retry"].state, NodeState::Failed);
+        assert_eq!(snap.nodes["downstream-hard"].state, NodeState::Skipped);
+        // `with-retry` retried on runner B as attempt 2
+        assert_eq!(snap.nodes["with-retry"].state, NodeState::Dispatched);
+        assert_eq!(
+            snap.nodes["with-retry"].assigned_runner.as_deref(),
+            Some("rn_linux_x86_64_b")
+        );
+        assert_eq!(snap.nodes["with-retry"].attempt, 2);
+
+        // A late/stale failure from dead runner A (attempt 1) must be ignored
+        let snap_after_stale = state
+            .handle_runner_event(RunnerStepEventReport {
+                runner_id: "rn_linux_x86_64_a".to_string(),
+                cert_fingerprint: "sha256:test".to_string(),
+                run_id: run_id.clone(),
+                step_id: "with-retry".to_string(),
+                attempt: 1,
+                event: NodeEvent::Failed {
+                    exit_code: Some(137),
+                    reason: "stale report".to_string(),
+                    duration_ms: 100,
+                },
+                manifest: None,
+                gpu_binding: None,
+                emitted_subgraph_toml: None,
+                signature: String::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            snap_after_stale.nodes["with-retry"].state,
+            NodeState::Dispatched
+        );
+        assert_eq!(
+            snap_after_stale.nodes["with-retry"]
+                .assigned_runner
+                .as_deref(),
+            Some("rn_linux_x86_64_b")
+        );
+    }
+
+    #[test]
+    fn ephemeral_runner_can_be_removed_from_fleet_while_preserving_audit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+
+        let mut ephemeral = test_runner("rn_linux_x86_64_ec2_1", "linux", "x86_64", now_ns());
+        ephemeral
+            .labels
+            .insert("elastic".to_string(), "true".to_string());
+        ephemeral.status = RunnerStatus::Offline;
+        state.store.upsert_runner(&ephemeral).unwrap();
+
+        assert_eq!(state.store.list_runners().unwrap().len(), 1);
+        let removed = state
+            .remove_runner_audited(
+                "rn_linux_x86_64_ec2_1",
+                ActorKind::Server,
+                "elastic-scaler",
+                Some("instance terminated".to_string()),
+            )
+            .unwrap();
+        assert!(removed);
+        assert!(state.store.list_runners().unwrap().is_empty());
+
+        let events = state
+            .store
+            .query_audit_events(&AuditQuery {
+                run_id: Some("_system".to_string()),
+                actor_id: Some("elastic-scaler".to_string()),
+                event_type: Some("FleetRunnerRemoved".to_string()),
+                step_id: None,
+            })
+            .unwrap();
+        assert_eq!(events.len(), 1);
+    }
 }

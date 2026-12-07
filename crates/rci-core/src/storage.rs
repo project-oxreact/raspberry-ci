@@ -768,6 +768,14 @@ impl SqliteStore {
         Ok(cloned)
     }
 
+    pub fn delete_runner(&self, runner_id: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn
+            .execute("DELETE FROM runners WHERE runner_id = ?1", params![runner_id])
+            .map_err(|e| RciError::Storage(e.to_string()))?;
+        Ok(deleted > 0)
+    }
+
     pub fn insert_enrollment_token(
         &self,
         token_hash: &str,
