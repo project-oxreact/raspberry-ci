@@ -22,7 +22,7 @@ use rci_runner::supervision::detect_host_supervision_caps;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::routes::build_router;
-use crate::state::{ServerState, mint_enrollment_token};
+use crate::state::{DEFAULT_CANCEL_HOLD_MAX_SECS, ServerState, mint_enrollment_token};
 
 #[derive(Parser)]
 #[command(name = "rci-server", about = "Raspberry CI Self-Hosted Control Plane")]
@@ -53,6 +53,9 @@ enum Commands {
         /// Mark a runner offline if no heartbeat is received within this many seconds.
         #[arg(long, env = "RCI_HEARTBEAT_TIMEOUT_SECS", default_value_t = 300)]
         heartbeat_timeout_secs: u64,
+        /// Maximum seconds to hold a step redispatch on a busy runner waiting for a cancelled attempt to exit.
+        #[arg(long, env = "RCI_CANCEL_HOLD_MAX_SECS", default_value_t = DEFAULT_CANCEL_HOLD_MAX_SECS)]
+        cancel_hold_max_secs: u64,
         /// Optional TOML configuration enabling elastic AWS EC2 Spot overflow runners (off by default).
         #[arg(long, env = "RCI_ELASTIC_CONFIG")]
         elastic_config: Option<PathBuf>,
@@ -98,9 +101,11 @@ async fn main() -> Result<()> {
             embedded_runner,
             base_workspace,
             heartbeat_timeout_secs,
+            cancel_hold_max_secs,
             elastic_config,
         } => {
             let state = ServerState::load(&cli.data_dir, cli.passphrase.as_deref())?;
+            state.set_cancel_hold_max_secs(cancel_hold_max_secs);
             if embedded_runner {
                 spawn_embedded_runner(state.clone(), base_workspace);
             }
@@ -226,7 +231,11 @@ fn spawn_embedded_runner(state: Arc<ServerState>, base_workspace: Option<PathBuf
 
             let (dispatches, stops) = {
                 let mut broker = state.broker.lock().unwrap();
-                broker.drain_for_heartbeat(&runner_id, record.active_steps)
+                broker.drain_for_heartbeat(
+                    &runner_id,
+                    record.active_steps,
+                    record.last_heartbeat_ns,
+                )
             };
 
             for stop in stops {
