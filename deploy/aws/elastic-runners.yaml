@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  Elastic EC2 Spot overflow runner infrastructure for Raspberry CI in eu-north-1
-  (Linux x86_64 and aarch64 Graviton). Egress-only networking over Tailscale,
-  IMDSv2 required, encrypted gp3 volumes, and least-privilege IAM.
+  Elastic EC2 overflow runner infrastructure for Raspberry CI in eu-north-1
+  (Linux x86_64 and aarch64 Graviton; On-Demand default, optional Spot).
+  Egress-only networking over Tailscale, IMDSv2 required, encrypted gp3 volumes,
+  and least-privilege IAM.
 
 Metadata:
   AWSToolsMetrics:
@@ -83,13 +84,23 @@ Parameters:
     MaxValue: 7200
     Description: On-instance poweroff timeout when rci-server is unreachable (default 15m).
 
+  CreateControlPlaneUser:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: >-
+      Whether to create a dedicated IAM user (no console access, no access key in the stack)
+      with only ControlPlanePolicy attached. Create its access key out of band via AWS CLI.
+
   CertificateBundle:
     Type: String
     Default: ""
     Description: >-
       Optional PEM-encoded root CA certificate for IAM Roles Anywhere (self-managed CA,
-      no AWS Private CA). Leave empty to skip creating the TrustAnchor, ControlPlaneRole,
-      and Profile resources.
+      no AWS Private CA; requires an unrestricted AWS account). Leave empty to skip creating
+      the TrustAnchor, ControlPlaneRole, and Profile resources.
 
   ControlPlaneCertCN:
     Type: String
@@ -100,6 +111,7 @@ Parameters:
       ControlPlaneRole via IAM Roles Anywhere.
 
 Conditions:
+  CreateControlPlaneUserCond: !Equals [!Ref CreateControlPlaneUser, "true"]
   EnableRolesAnywhere: !Not [!Equals [!Ref CertificateBundle, ""]]
 
 Resources:
@@ -618,12 +630,13 @@ Resources:
       com.aws.cloudformation.Context:
         why: Least-privilege managed policy for the out-of-AWS rci-server control plane principal.
         must: >-
-          Allow launching only from LaunchTemplateX8664 and LaunchTemplateAarch64, PassRole only for
-          ElasticRunnerRole to ec2.amazonaws.com, TerminateInstances only on instances tagged
-          rci:managed=true and rci:server=<ServerId>, and SSM token writes only under /rci/enroll/<ServerId>/*.
+          Allow launching only from LaunchTemplateX8664 and LaunchTemplateAarch64 (On-Demand via
+          RunInstances and optionally Spot via CreateFleet), PassRole only for ElasticRunnerRole to
+          ec2.amazonaws.com, TerminateInstances only on instances tagged rci:managed=true and
+          rci:server=<ServerId>, and SSM token writes only under /rci/enroll/<ServerId>/*.
     Properties:
       ManagedPolicyName: !Sub "${AWS::StackName}-control-plane-policy"
-      Description: Least-privilege EC2 Spot scaling policy for Raspberry CI control plane
+      Description: Least-privilege EC2 elastic scaling policy for Raspberry CI control plane
       PolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -644,11 +657,25 @@ Resources:
             Resource:
               - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateX8664}"
               - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateAarch64}"
-          - Sid: CreateInstantSpotFleetAndTaggedResources
+          - Sid: RunInstancesFromApprovedTemplatesWithTags
+            Effect: Allow
+            Action:
+              - ec2:RunInstances
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+            Condition:
+              StringEquals:
+                aws:RequestTag/rci:managed: "true"
+                aws:RequestTag/rci:server: !Ref ServerId
+              ArnEquals:
+                ec2:LaunchTemplate:
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateX8664}"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateAarch64}"
+          - Sid: CreateInstantSpotFleetWithTags
             Effect: Allow
             Action:
               - ec2:CreateFleet
-              - ec2:RunInstances
             Resource:
               - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:fleet/*"
               - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
@@ -666,6 +693,11 @@ Resources:
               - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
               - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*"
               - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${ElasticRunnerSecurityGroup}"
+            Condition:
+              ArnEquals:
+                ec2:LaunchTemplate:
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateX8664}"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${LaunchTemplateAarch64}"
           - Sid: TagResourcesAtLaunchOnly
             Effect: Allow
             Action:
@@ -710,6 +742,25 @@ Resources:
               - ssm:PutParameter
               - ssm:DeleteParameter
             Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/rci/enroll/${ServerId}/*"
+
+  ControlPlaneUser:
+    Type: AWS::IAM::User
+    Condition: CreateControlPlaneUserCond
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Dedicated least-privilege IAM user for the out-of-AWS rci-server control plane.
+        must: >-
+          Attach only ControlPlanePolicy, configure no LoginProfile (no console access), and create
+          no AccessKey in CloudFormation (operator creates the access key out of band).
+    Properties:
+      UserName: !Sub "${AWS::StackName}-control-plane"
+      ManagedPolicyArns:
+        - !Ref ControlPlanePolicy
+      Tags:
+        - Key: rci:managed
+          Value: "true"
+        - Key: rci:server
+          Value: !Ref ServerId
 
   ControlPlaneTrustAnchor:
     Type: AWS::RolesAnywhere::TrustAnchor
@@ -791,11 +842,11 @@ Resources:
 
 Outputs:
   LaunchTemplateX8664Id:
-    Description: Launch template ID for linux/x86_64 Spot runners
+    Description: Launch template ID for linux/x86_64 elastic runners
     Value: !Ref LaunchTemplateX8664
 
   LaunchTemplateAarch64Id:
-    Description: Launch template ID for linux/aarch64 (Graviton) Spot runners
+    Description: Launch template ID for linux/aarch64 (Graviton) elastic runners
     Value: !Ref LaunchTemplateAarch64
 
   TailscaleAuthKeySecretArn:
@@ -813,6 +864,16 @@ Outputs:
   ControlPlanePolicyArn:
     Description: Least-privilege IAM ManagedPolicy ARN to attach to the rci-server principal
     Value: !Ref ControlPlanePolicy
+
+  ControlPlaneUserName:
+    Condition: CreateControlPlaneUserCond
+    Description: Dedicated IAM user name for rci-server (create access key out of band)
+    Value: !Ref ControlPlaneUser
+
+  ControlPlaneUserArn:
+    Condition: CreateControlPlaneUserCond
+    Description: Dedicated IAM user ARN for rci-server
+    Value: !GetAtt ControlPlaneUser.Arn
 
   ControlPlaneTrustAnchorArn:
     Condition: EnableRolesAnywhere

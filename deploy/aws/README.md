@@ -1,6 +1,13 @@
-# Elastic AWS EC2 Spot Overflow Runners (`eu-north-1`)
+# Elastic AWS EC2 Overflow Runners (`eu-north-1`)
 
 This directory contains the AWS infrastructure template and example server configuration for Raspberry CI's optional elastic overflow runners.
+
+## AWS Plan Constraints (Paid Plan vs Unrestricted Account)
+
+Projects on the **Paid plan** of the new AWS experience have a managed Service Control Policy (SCP) that denies `ec2:CreateFleet`, `ec2:RequestSpotInstances`, Spot `ec2:RunInstances` (`ec2:InstanceMarketType = spot`), and `rolesanywhere:*`, while allowing On-Demand `ec2:RunInstances`, `iam:*`, `ssm:*`, `secretsmanager:*`, `budgets:*`, and `cloudformation:*`.
+
+- **Default (`aws.market = "on-demand"` + dedicated IAM user key):** Works out of the box on the Paid plan. `rci-server` launches On-Demand instances via `ec2:RunInstances` (trying each target's `instance_types` in price order and falling back on `InsufficientInstanceCapacity` / `Unsupported`), authenticated with an out-of-band access key for `ControlPlaneUser` (scoped exclusively to `ControlPlanePolicy`, no console access).
+- **Optional (`aws.market = "spot"` / IAM Roles Anywhere):** Supported for unrestricted AWS accounts without the Paid-plan managed SCP. Setting `aws.market = "spot"` switches launches to EC2 `CreateFleet` (`type=instant`, `price-capacity-optimized`), and passing a self-managed root CA PEM in `CertificateBundle` enables IAM Roles Anywhere.
 
 ## Why CloudFormation YAML?
 
@@ -14,8 +21,8 @@ This deployment uses a single self-contained CloudFormation template (`elastic-r
 
 1. **On-prem primary, AWS overflow only:** `rci-server` always prefers online on-prem runners over runners labeled `elastic=true`. Elastic instances only receive overflow when on-prem runners are busy or unavailable, and drain back to idle as soon as on-prem capacity opens up.
 2. **Targets:** `linux/x86_64` and `linux/aarch64` (Graviton) only. macOS, Windows, and GPU steps never trigger AWS launches.
-3. **Spot only with `price-capacity-optimized`:** Launches use EC2 `CreateFleet` (`type=instant`) across 16-vCPU compute-optimized instance types per architecture by default (`c7i.4xlarge`, `c7a.4xlarge` for `x86_64`; `c7g.4xlarge`, `c8g.4xlarge` for `aarch64` — all verified offered in `eu-north-1`; two instances use the full 32-vCPU Spot quota). Smaller 8-vCPU `2xlarge` fallbacks may optionally be appended, while burstable T-family instances are rejected at config validation time.
-4. **Hard instance cap & Spot vCPU budget:** Defaults to `max_instances = 2` and `max_vcpus = 32` across all targets combined (matching the `eu-north-1` Standard Spot vCPU quota `L-34B43A08`), enforced in code and counting already-launching instances. Spot quota / vCPU-limit / insufficient-capacity errors (`MaxSpotInstanceCountExceeded`, `VcpuLimitExceeded`, `InsufficientInstanceCapacity`, `UnfulfillableCapacity`) are treated cleanly as transient no-capacity rather than crashing the scaler.
+3. **On-Demand default with price-ordered fallback (and optional Spot):** By default (`aws.market = "on-demand"`), launches use `ec2:RunInstances` across 16-vCPU compute-optimized instance types ordered by `eu-north-1` On-Demand price (`c7g.4xlarge` at `~$0.619/h` -> `c8g.4xlarge` at `~$0.681/h` for `linux/aarch64`; `c7i.4xlarge` at `~$0.764/h` -> `c7a.4xlarge` at `~$0.879/h` for `linux/x86_64`), moving to the next type on `InsufficientInstanceCapacity` or `Unsupported`. On unrestricted accounts, `aws.market = "spot"` enables `CreateFleet` (`type=instant`, `price-capacity-optimized`). Burstable T-family instances are rejected at config validation time.
+4. **Hard instance cap, vCPU budget & On-Demand cost profile:** Defaults to `max_instances = 2` and `max_vcpus = 32` across all targets combined (fitting two 16-vCPU `4xlarge` instances comfortably under the `eu-north-1` Standard On-Demand vCPU quota `L-1216C47A` = 64, and matching the Spot quota `L-34B43A08` = 32). Quota / capacity errors (`VcpuLimitExceeded`, `InstanceLimitExceeded`, `InsufficientInstanceCapacity`, `MaxSpotInstanceCountExceeded`, `UnfulfillableCapacity`) are treated cleanly as transient no-capacity rather than crashing the scaler. At `~$0.62–$0.88/h` per instance with a 10-minute idle timeout, an occasional 20-minute overflow build costs `~$0.31–$0.44` (including idle drain), and the `$30`/month budget alert plus 2-instance / 6-hour caps bound worst-case spend.
 5. **Run-level runner affinity:** By default, all steps in a run targeting the same `os/arch` pin to the runner that executes the first step of that target (so multi-step tracks sharing a checkout/build directory never split across machines). A step can override the group via `affinity = "<key>"` or opt out via `affinity = "none"`. Pinned steps wait for their online runner and are not counted as scale-up demand. If a pinned runner is lost (offline or Spot-preempted), the scheduler unpins the group and restarts it from its root steps on another runner (re-running already-finished steps in that group because their workspace is gone, bounded by retry/`infra_requeues` limits).
 6. **Grace period & idle drain:** Scales up only after unmet ready CPU steps wait for `scale_up_grace_secs` (default 2 min). Scales down after `idle_timeout_secs` (default 10 min) by cordoning the runner first, re-checking that no step snuck in, terminating via EC2, and removing the ephemeral runner from the fleet table.
 7. **Multi-layer anti-leak backstops:**
@@ -40,12 +47,44 @@ The launch template enables `InstanceMetadataTags=enabled` (with `HttpTokens=req
 
 ## Control-Plane AWS Credentials (Outside AWS)
 
-`rci-server` runs on your Raspberry Pi outside AWS, so it needs credentials with the `ControlPlanePolicy` managed policy created by this stack. **IAM Roles Anywhere** is the recommended and supported default (zero static AWS keys on the Pi).
+`rci-server` runs on your Raspberry Pi outside AWS, so it needs credentials with **only** the `ControlPlanePolicy` managed policy created by this stack (launch only from the two launch templates with `rci:managed=true` and `rci:server=<ServerId>`, terminate only matching managed instances, write/delete SSM tokens only under `/rci/enroll/<ServerId>/*`).
 
-### Option A: IAM Roles Anywhere (Recommended — Built into `elastic-runners.yaml`)
-- Uses short-lived 1-hour STS credentials exchanged via an X.509 EC P-256 client certificate stored on the Raspberry Pi (`aws_signing_helper` configured via `credential_process` in `~/.aws/config`).
-- **Pros:** No long-lived static AWS access keys; automatic 1-hour session rotation; self-managed root CA (no AWS Private CA fees); trust policy pins both the `TrustAnchor` ARN and the leaf certificate's Subject CN (`ControlPlaneCertCN`, default `rci-control-plane`).
-- **CloudFormation resources (optional):** Passing the PEM-encoded root CA certificate in the `CertificateBundle` stack parameter automatically creates `ControlPlaneTrustAnchor`, `ControlPlaneRole` (with `ControlPlanePolicy` attached), and `ControlPlaneProfile` (`DurationSeconds: 3600`), and exports `ControlPlaneTrustAnchorArn`, `ControlPlaneProfileArn`, and `ControlPlaneRoleArn`. Leaving `CertificateBundle` empty omits those resources.
+### Option A: Dedicated IAM User Access Key (Default — Works on Paid Plan)
+By default (`CreateControlPlaneUser=true`), the stack creates `ControlPlaneUser` (`<stack>-control-plane`) with **only** `ControlPlanePolicy` attached, **no console password (`LoginProfile`)**, and **no access key in CloudFormation** (so secrets never appear in stack templates or outputs).
+
+1. **Create the access key out of band** from your admin CLI using the `ControlPlaneUserName` stack output:
+   ```bash
+   aws iam create-access-key \
+     --user-name <ControlPlaneUserName>
+   ```
+2. **Install the key on the Raspberry Pi** for the user running `rci-server` (strict `0600` permissions, placeholders shown):
+   ```bash
+   mkdir -p ~/.aws
+   chmod 700 ~/.aws
+
+   cat > ~/.aws/credentials <<'EOF'
+   [default]
+   aws_access_key_id = <your-access-key-id>
+   aws_secret_access_key = <your-secret-access-key>
+   EOF
+   chmod 600 ~/.aws/credentials
+
+   cat > ~/.aws/config <<'EOF'
+   [default]
+   region = eu-north-1
+   EOF
+   chmod 600 ~/.aws/config
+   ```
+3. **Verify on the Pi** as the `rci-server` user (and set `AWS_SHARED_CREDENTIALS_FILE` / `AWS_CONFIG_FILE` in your `systemd` unit if `rci-server` runs under a dedicated service user):
+   ```bash
+   aws sts get-caller-identity --region eu-north-1
+   ```
+4. **Rotate periodically** by creating a second key, updating `~/.aws/credentials`, restarting `rci-server`, and deleting the old key via `aws iam delete-access-key`.
+
+### Option B: IAM Roles Anywhere (Optional — Requires Unrestricted Account)
+- Uses short-lived 1-hour STS credentials exchanged via an X.509 EC P-256 client certificate stored on the Raspberry Pi (`aws_signing_helper` configured via `credential_process` in `~/.aws/config`), with zero static AWS keys on the Pi.
+- **Note:** `rolesanywhere:*` is denied on the Paid plan of the new AWS experience; use Option A on Paid-plan projects.
+- **CloudFormation resources (off by default):** Passing a PEM-encoded self-managed root CA certificate in `CertificateBundle` (and optionally `CreateControlPlaneUser=false`) creates `ControlPlaneTrustAnchor`, `ControlPlaneRole` (with `ControlPlanePolicy` attached), and `ControlPlaneProfile` (`DurationSeconds: 3600`), and exports `ControlPlaneTrustAnchorArn`, `ControlPlaneProfileArn`, and `ControlPlaneRoleArn`.
 
 #### Pi-Side Setup for IAM Roles Anywhere
 
@@ -112,10 +151,6 @@ The launch template enables `InstanceMetadataTags=enabled` (with `HttpTokens=req
 
    `aws-config` in `rci-server` supports `credential_process` out of the box. Verify on the Pi as the `rci-server` user with `aws sts get-caller-identity --region eu-north-1` (and set `AWS_CONFIG_FILE` in the `systemd` unit if `rci-server` runs under a service user whose `$HOME` differs).
 
-### Option B: Narrowly Scoped IAM User Access Key (Fallback)
-- Leave `CertificateBundle` empty when deploying the stack, create a dedicated IAM user (e.g. `rci-elastic-controller`) with **only** the `ControlPlanePolicy` managed policy attached, and store one access key in `~/.aws/credentials` (`0600`) on the Pi.
-- **Cons:** Long-lived static key that must be rotated periodically (though blast radius is bounded by `ControlPlanePolicy`).
-
 ## Release Binaries Required for Bootstrap
 
 The Phase 1 bootstrap script downloads the prebuilt `rci-runner` binary from `RunnerReleaseBaseUrl` (GitHub Release assets of `project-strange-quark/raspberry-ci`) and verifies its SHA-256 digest:
@@ -130,15 +165,14 @@ Publish both binaries as GitHub Release assets on `project-strange-quark/raspber
 1. **Tailscale ACL & auth key:**
    - Define tag `tag:rci-elastic` in your Tailscale ACL policy allowing outbound TCP to your `rci-server` port only (and disallowing inbound connections or access to unrelated tailnet devices).
    - Generate a **reusable, ephemeral, pre-authorized** auth key tagged with `tag:rci-elastic`.
-2. **Generate the EC P-256 CA & Pi leaf certificate** following the IAM Roles Anywhere steps above (`ca.pem` for CloudFormation; `rci-control-plane.crt` + `rci-control-plane.key` on the Pi).
-3. **Verify 16-vCPU Spot offerings in `eu-north-1` (read-only):**
+2. **Verify 16-vCPU instance offerings in `eu-north-1` (read-only):**
    ```bash
    aws ec2 describe-instance-type-offerings \
      --region eu-north-1 --location-type region \
-     --filters Name=instance-type,Values=c7i.4xlarge,c7a.4xlarge,c7g.4xlarge,c8g.4xlarge \
+     --filters Name=instance-type,Values=c7g.4xlarge,c8g.4xlarge,c7i.4xlarge,c7a.4xlarge \
      --query 'InstanceTypeOfferings[].InstanceType' --output table
    ```
-4. **Deploy the CloudFormation stack in `eu-north-1`** (with IAM Roles Anywhere and SHA-256 pinned runner binaries):
+3. **Deploy the CloudFormation stack in `eu-north-1`** (default: creates `ControlPlaneUser`, skips IAM Roles Anywhere; SHA-256 pinned runner binaries):
    ```bash
    aws cloudformation deploy \
      --region eu-north-1 \
@@ -152,26 +186,25 @@ Publish both binaries as GitHub Release assets on `project-strange-quark/raspber
        VpcId=vpc-00000000000000000 \
        RunnerReleaseBaseUrl=https://github.com/project-strange-quark/raspberry-ci/releases/download/v0.1.0 \
        RunnerSha256X8664=<sha256-of-rci-runner-linux-x86_64> \
-       RunnerSha256Aarch64=<sha256-of-rci-runner-linux-aarch64> \
-       ControlPlaneCertCN=rci-control-plane \
-       "CertificateBundle=$(cat ca.pem)"
+       RunnerSha256Aarch64=<sha256-of-rci-runner-linux-aarch64>
    ```
-5. **Create the monthly `$30` USD AWS Budgets alert** (after replacing `alerts@example.com` in `deploy/aws/budget-notifications.json` and substituting your project ID):
+   *(On an unrestricted AWS account using IAM Roles Anywhere instead, add `CreateControlPlaneUser=false`, `ControlPlaneCertCN=rci-control-plane`, and `"CertificateBundle=$(cat ca.pem)"`.)*
+4. **Create the monthly `$30` USD AWS Budgets alert** (after replacing `alerts@example.com` in `deploy/aws/budget-notifications.json` and substituting your project ID):
    ```bash
    aws budgets create-budget \
      --account-id <your-project-id> \
      --budget file://deploy/aws/budget.json \
      --notifications-with-subscribers file://deploy/aws/budget-notifications.json
    ```
-6. **Store the Tailscale auth key in the created Secrets Manager secret:**
+5. **Store the Tailscale auth key in the created Secrets Manager secret:**
    ```bash
    aws secretsmanager put-secret-value \
      --region eu-north-1 \
      --secret-id <TailscaleAuthKeySecretArn> \
      --secret-string '<your-ephemeral-tagged-tailscale-key>'
    ```
-7. **Configure `aws_signing_helper` and `~/.aws/config`** on the Raspberry Pi using the stack's `ControlPlaneTrustAnchorArn`, `ControlPlaneProfileArn`, and `ControlPlaneRoleArn` outputs (see Pi-Side Setup above).
-8. **Build & run `rci-server` with elastic support:**
+6. **Mint the IAM user access key & configure `~/.aws/credentials` (`0600`) on the Raspberry Pi** using the stack's `ControlPlaneUserName` output (Option A above; or configure `aws_signing_helper` if using Option B on an unrestricted account).
+7. **Build & run `rci-server` with elastic support:**
    ```bash
    cargo build -p rci-server --release --features aws-ec2
    cp deploy/aws/elastic.example.toml /etc/rci/elastic.toml

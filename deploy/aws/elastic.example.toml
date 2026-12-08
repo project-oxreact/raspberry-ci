@@ -1,4 +1,4 @@
-# Elastic AWS EC2 Spot overflow configuration for rci-server.
+# Elastic AWS EC2 overflow configuration for rci-server.
 # Off by default: set `enabled = true` and pass `--elastic-config /path/to/elastic.toml`
 # to an `rci-server` binary compiled with `--features aws-ec2`.
 
@@ -12,7 +12,7 @@ server_url = "http://rci-server.tailnet-example.ts.net:8443"
 
 # Cost & safety guards (defaults shown):
 max_instances = 2            # Hard cap across all targets simultaneously
-max_vcpus = 32               # Hard Spot vCPU budget (matches eu-north-1 quota L-34B43A08)
+max_vcpus = 32               # Hard vCPU budget (2 x 16-vCPU 4xlarge; eu-north-1 On-Demand quota L-1216C47A is 64, Spot L-34B43A08 is 32)
 scale_up_grace_secs = 120    # Wait 2m of unmet frontier demand before launching
 idle_timeout_secs = 600      # Cordon and terminate after 10m idle
 max_lifetime_secs = 21600    # Hard 6h lifetime cap even if busy
@@ -22,19 +22,20 @@ token_ttl_secs = 900         # One-time enrollment token TTL (15m)
 
 [aws]
 region = "eu-north-1"
+# Purchasing option: "on-demand" (default, uses ec2:RunInstances) or "spot" (uses ec2:CreateFleet;
+# requires an unrestricted AWS account without the Paid-plan managed SCP).
+market = "on-demand"
 ssm_token_prefix = "/rci/enroll"
 
-# Compute-optimized 16-vCPU Spot pools in eu-north-1 (no T-family burstables).
-# Two 16-vCPU 4xlarge instances use the full 32-vCPU Spot quota (L-34B43A08).
-# You may optionally append 8-vCPU fallbacks (e.g. "c7i.2xlarge", "c7a.2xlarge" or
-# "c6g.4xlarge", "c7g.2xlarge", "c8g.2xlarge") if Spot capacity is tight.
+# Compute-optimized 16-vCPU pools in eu-north-1 (no T-family burstables), ordered by On-Demand price.
+# On-Demand launches try instance_types in order and fall back on InsufficientInstanceCapacity/Unsupported.
 # Replace launch_template_id values with the CloudFormation stack outputs.
-[aws.targets."linux/x86_64"]
-launch_template_id = "lt-00000000000000001"
-launch_template_version = "$Default"
-instance_types = ["c7i.4xlarge", "c7a.4xlarge"]
-
 [aws.targets."linux/aarch64"]
 launch_template_id = "lt-00000000000000002"
 launch_template_version = "$Default"
 instance_types = ["c7g.4xlarge", "c8g.4xlarge"]
+
+[aws.targets."linux/x86_64"]
+launch_template_id = "lt-00000000000000001"
+launch_template_version = "$Default"
+instance_types = ["c7i.4xlarge", "c7a.4xlarge"]
