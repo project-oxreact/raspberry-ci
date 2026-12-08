@@ -254,7 +254,9 @@ Resources:
             exec > >(tee -a /var/log/rci-bootstrap.log) 2>&1
 
             # Fail closed: if bootstrap aborts for any reason, terminate via shutdown
-            trap 'echo "[rci-bootstrap] fatal error on line $LINENO; shutting down"; systemctl poweroff -f || poweroff -f' ERR
+            # Print the failing command and the log tail to the serial console (ec2 get-console-output)
+            # and wait a minute so the output can be read before the instance terminates.
+            trap 'rc=$?; { echo "[rci-bootstrap] fatal: line $LINENO exit $rc: $BASH_COMMAND"; tail -n 40 /var/log/rci-bootstrap.log; } >/dev/console 2>&1; sleep 60; systemctl poweroff -f || poweroff -f' ERR
 
             ARCH="x86_64"
             NODE_ARCH="x64"
@@ -360,8 +362,10 @@ Resources:
             TS_AUTH_KEY=$(aws secretsmanager get-secret-value \
               --region "$AWS_REGION" --secret-id "$TS_SECRET_ARN" \
               --query SecretString --output text)
+            # Runner ids contain underscores, which are not valid in a DNS label.
+            TS_HOSTNAME=$(printf '%s' "$RUNNER_ID" | tr '_A-Z' '-a-z' | cut -c1-63)
             tailscale up --auth-key="$TS_AUTH_KEY" --advertise-tags="$TS_TAG" \
-              --hostname="$RUNNER_ID" --accept-dns=true
+              --hostname="$TS_HOSTNAME" --accept-dns=true
             unset TS_AUTH_KEY
 
             # 5. Prepare rci user & Strange Quark repo cache paths
@@ -469,7 +473,9 @@ Resources:
             set -euo pipefail
             exec > >(tee -a /var/log/rci-bootstrap.log) 2>&1
 
-            trap 'echo "[rci-bootstrap] fatal error on line $LINENO; shutting down"; systemctl poweroff -f || poweroff -f' ERR
+            # Print the failing command and the log tail to the serial console (ec2 get-console-output)
+            # and wait a minute so the output can be read before the instance terminates.
+            trap 'rc=$?; { echo "[rci-bootstrap] fatal: line $LINENO exit $rc: $BASH_COMMAND"; tail -n 40 /var/log/rci-bootstrap.log; } >/dev/console 2>&1; sleep 60; systemctl poweroff -f || poweroff -f' ERR
 
             ARCH="aarch64"
             NODE_ARCH="arm64"
@@ -571,8 +577,10 @@ Resources:
             TS_AUTH_KEY=$(aws secretsmanager get-secret-value \
               --region "$AWS_REGION" --secret-id "$TS_SECRET_ARN" \
               --query SecretString --output text)
+            # Runner ids contain underscores, which are not valid in a DNS label.
+            TS_HOSTNAME=$(printf '%s' "$RUNNER_ID" | tr '_A-Z' '-a-z' | cut -c1-63)
             tailscale up --auth-key="$TS_AUTH_KEY" --advertise-tags="$TS_TAG" \
-              --hostname="$RUNNER_ID" --accept-dns=true
+              --hostname="$TS_HOSTNAME" --accept-dns=true
             unset TS_AUTH_KEY
 
             id -u rci >/dev/null 2>&1 || useradd -m -s /bin/bash rci
