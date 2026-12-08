@@ -74,7 +74,7 @@ impl InstanceState {
 
 #[derive(Debug)]
 pub enum LaunchError {
-    /// Transient Spot capacity or vCPU quota limit reached; scaler backs off cleanly.
+    /// Transient capacity or vCPU/instance quota limit reached; scaler backs off cleanly.
     NoCapacity(String),
     /// Unexpected provider error (network, auth, misconfiguration).
     #[allow(dead_code)]
@@ -84,10 +84,150 @@ pub enum LaunchError {
 impl std::fmt::Display for LaunchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NoCapacity(msg) => write!(f, "no Spot capacity/quota available: {msg}"),
+            Self::NoCapacity(msg) => write!(f, "no capacity/quota available: {msg}"),
             Self::Other(e) => write!(f, "{e}"),
         }
     }
+}
+
+/// Outcome classification for a single On-Demand `ec2:RunInstances` attempt for one instance type.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub enum OnDemandAttemptError {
+    /// This specific instance type lacks capacity or is unsupported in the target AZ/region;
+    /// caller should try the next configured instance type.
+    TypeUnavailable { code: String, message: String },
+    /// Project-wide vCPU or instance quota exceeded; stop trying other types and back off.
+    QuotaExceeded { code: String, message: String },
+    /// Non-capacity/non-quota failure (auth, invalid launch template, network, etc.).
+    Other(anyhow::Error),
+}
+
+/// Returns true when an AWS EC2 error code/message means this specific instance type is
+/// unavailable and On-Demand launch should fall back to the next configured instance type.
+#[allow(dead_code)]
+pub fn is_type_unavailable_error(code: Option<&str>, message: &str) -> bool {
+    const CODES: &[&str] = &[
+        "InsufficientInstanceCapacity",
+        "InsufficientCapacity",
+        "Unsupported",
+    ];
+    if let Some(c) = code
+        && CODES.iter().any(|k| c.eq_ignore_ascii_case(k))
+    {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("insufficientinstancecapacity")
+        || lower.contains("insufficient capacity")
+        || lower.contains("insufficient instance capacity")
+        || lower.contains("requested configuration is currently not supported")
+}
+
+/// Returns true when an AWS EC2 error code/message indicates a vCPU or instance count quota limit.
+#[allow(dead_code)]
+pub fn is_quota_limit_error(code: Option<&str>, message: &str) -> bool {
+    const CODES: &[&str] = &[
+        "VcpuLimitExceeded",
+        "InstanceLimitExceeded",
+        "MaxSpotInstanceCountExceeded",
+        "MaxSpotFleetRequestCountExceeded",
+    ];
+    if let Some(c) = code
+        && CODES.iter().any(|k| c.eq_ignore_ascii_case(k))
+    {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("vcpu limit")
+        || lower.contains("vcpu quota")
+        || lower.contains("vcpulimitexceeded")
+        || lower.contains("instancelimitexceeded")
+        || lower.contains("maxspotinstancecountexceeded")
+}
+
+/// Returns true for any capacity or quota error on Spot `CreateFleet`.
+#[allow(dead_code)]
+pub fn is_spot_capacity_or_quota_error(code: Option<&str>, message: &str) -> bool {
+    const SPOT_CODES: &[&str] = &["UnfulfillableCapacity", "SpotMaxPriceTooLow"];
+    if is_type_unavailable_error(code, message) || is_quota_limit_error(code, message) {
+        return true;
+    }
+    if let Some(c) = code
+        && SPOT_CODES.iter().any(|k| c.eq_ignore_ascii_case(k))
+    {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("unfulfillablecapacity")
+}
+
+#[allow(dead_code)]
+pub fn classify_on_demand_error(
+    code: Option<&str>,
+    message: &str,
+    raw_err: anyhow::Error,
+) -> OnDemandAttemptError {
+    if is_quota_limit_error(code, message) {
+        return OnDemandAttemptError::QuotaExceeded {
+            code: code.unwrap_or("QuotaLimitExceeded").to_string(),
+            message: message.to_string(),
+        };
+    }
+    if is_type_unavailable_error(code, message) {
+        return OnDemandAttemptError::TypeUnavailable {
+            code: code.unwrap_or("InsufficientInstanceCapacity").to_string(),
+            message: message.to_string(),
+        };
+    }
+    OnDemandAttemptError::Other(raw_err)
+}
+
+/// Tries On-Demand `instance_types` strictly in order:
+/// - Returns `(instance_id, chosen_type)` on the first successful launch.
+/// - Moves to the next type on `InsufficientInstanceCapacity` / `Unsupported`.
+/// - Immediately returns `LaunchError::NoCapacity` on `VcpuLimitExceeded` / `InstanceLimitExceeded`
+///   or if every configured instance type is unavailable.
+/// - Immediately returns `LaunchError::Other` on unexpected errors.
+#[allow(dead_code)]
+pub async fn launch_on_demand_with_fallback<F, Fut>(
+    instance_types: &[String],
+    mut try_launch: F,
+) -> std::result::Result<(String, String), LaunchError>
+where
+    F: FnMut(&str) -> Fut,
+    Fut: Future<Output = std::result::Result<String, OnDemandAttemptError>>,
+{
+    if instance_types.is_empty() {
+        return Err(LaunchError::Other(anyhow::anyhow!(
+            "no instance types configured for On-Demand launch"
+        )));
+    }
+
+    let mut unavailable_details = Vec::new();
+    for itype in instance_types {
+        match try_launch(itype).await {
+            Ok(instance_id) => return Ok((instance_id, itype.clone())),
+            Err(OnDemandAttemptError::TypeUnavailable { code, message }) => {
+                tracing::warn!(
+                    instance_type = %itype,
+                    error_code = %code,
+                    error_message = %message,
+                    "EC2 On-Demand instance type unavailable; trying next configured type"
+                );
+                unavailable_details.push(format!("{itype} ({code}: {message})"));
+            }
+            Err(OnDemandAttemptError::QuotaExceeded { code, message }) => {
+                return Err(LaunchError::NoCapacity(format!("{code}: {message}")));
+            }
+            Err(OnDemandAttemptError::Other(err)) => return Err(LaunchError::Other(err)),
+        }
+    }
+
+    Err(LaunchError::NoCapacity(format!(
+        "all configured On-Demand instance types unavailable: {}",
+        unavailable_details.join("; ")
+    )))
 }
 
 impl std::error::Error for LaunchError {}

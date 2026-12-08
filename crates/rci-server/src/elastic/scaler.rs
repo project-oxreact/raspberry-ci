@@ -678,6 +678,7 @@ mod tests {
             token_ttl_secs: 900,
             aws: AwsElasticConfig {
                 region: "eu-north-1".to_string(),
+                market: crate::elastic::config::AwsMarket::OnDemand,
                 ssm_token_prefix: "/rci/enroll".to_string(),
                 targets,
             },
@@ -1245,5 +1246,203 @@ mod tests {
             updated.nodes["a"].assigned_runner.as_deref(),
             Some("rn_linux_x86_64_onprem")
         );
+    }
+
+    #[tokio::test]
+    async fn on_demand_market_defaults_quota_codes_and_fallback_selection() {
+        use crate::elastic::config::{
+            AwsMarket, DEFAULT_ONDEMAND_VCPU_QUOTA_CODE, DEFAULT_SPOT_VCPU_QUOTA_CODE,
+        };
+        use crate::elastic::provider::{
+            classify_on_demand_error, launch_on_demand_with_fallback,
+        };
+
+        // 1. Config parsing: aws.market defaults to "on-demand", parses "spot", rejects invalid
+        let default_toml = r#"
+            enabled = true
+            server_id = "rci-main"
+            [aws]
+            region = "eu-north-1"
+            [aws.targets."linux/aarch64"]
+            launch_template_id = "lt-arm"
+            instance_types = ["c7g.4xlarge", "c8g.4xlarge"]
+        "#;
+        let cfg_default: ElasticConfig = toml::from_str(default_toml).unwrap();
+        cfg_default.validate().unwrap();
+        assert_eq!(cfg_default.aws.market, AwsMarket::OnDemand);
+        assert_eq!(
+            cfg_default.aws.market.vcpu_quota_code(),
+            DEFAULT_ONDEMAND_VCPU_QUOTA_CODE
+        );
+        assert_eq!(AwsMarket::OnDemand.vcpu_quota_code(), "L-1216C47A");
+        assert_eq!(
+            AwsMarket::Spot.vcpu_quota_code(),
+            DEFAULT_SPOT_VCPU_QUOTA_CODE
+        );
+        assert_eq!(AwsMarket::Spot.vcpu_quota_code(), "L-34B43A08");
+
+        let spot_toml = r#"
+            enabled = true
+            server_id = "rci-main"
+            [aws]
+            region = "eu-north-1"
+            market = "spot"
+            [aws.targets."linux/x86_64"]
+            launch_template_id = "lt-x64"
+            instance_types = ["c7i.4xlarge", "c7a.4xlarge"]
+        "#;
+        let cfg_spot: ElasticConfig = toml::from_str(spot_toml).unwrap();
+        cfg_spot.validate().unwrap();
+        assert_eq!(cfg_spot.aws.market, AwsMarket::Spot);
+
+        let bad_market_toml = r#"
+            enabled = true
+            [aws]
+            market = "reserved"
+        "#;
+        assert!(toml::from_str::<ElasticConfig>(bad_market_toml).is_err());
+
+        // 2. Fallback on InsufficientInstanceCapacity tries instance_types in order
+        let types = vec!["c7g.4xlarge".to_string(), "c8g.4xlarge".to_string()];
+        let mut tried = Vec::new();
+        let res = launch_on_demand_with_fallback(&types, |it| {
+            tried.push(it.to_string());
+            let it_owned = it.to_string();
+            async move {
+                if it_owned == "c7g.4xlarge" {
+                    Err(classify_on_demand_error(
+                        Some("InsufficientInstanceCapacity"),
+                        "no c7g.4xlarge right now",
+                        anyhow::anyhow!("no cap"),
+                    ))
+                } else {
+                    Ok("i-ondemand-c8g".to_string())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tried, vec!["c7g.4xlarge", "c8g.4xlarge"]);
+        assert_eq!(res, ("i-ondemand-c8g".to_string(), "c8g.4xlarge".to_string()));
+
+        // 3. Fallback on Unsupported moves to the next configured type
+        let types_x64 = vec!["c7i.4xlarge".to_string(), "c7a.4xlarge".to_string()];
+        let mut tried_x64 = Vec::new();
+        let res_x64 = launch_on_demand_with_fallback(&types_x64, |it| {
+            tried_x64.push(it.to_string());
+            let it_owned = it.to_string();
+            async move {
+                if it_owned == "c7i.4xlarge" {
+                    Err(classify_on_demand_error(
+                        Some("Unsupported"),
+                        "The requested configuration is currently not supported",
+                        anyhow::anyhow!("unsupported"),
+                    ))
+                } else {
+                    Ok("i-ondemand-c7a".to_string())
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tried_x64, vec!["c7i.4xlarge", "c7a.4xlarge"]);
+        assert_eq!(
+            res_x64,
+            ("i-ondemand-c7a".to_string(), "c7a.4xlarge".to_string())
+        );
+
+        // 4. All types unavailable -> LaunchError::NoCapacity
+        let err_all = launch_on_demand_with_fallback(&types, |_| async {
+            Err(classify_on_demand_error(
+                Some("InsufficientInstanceCapacity"),
+                "none available",
+                anyhow::anyhow!("none"),
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err_all, LaunchError::NoCapacity(msg) if msg.contains("c7g.4xlarge") && msg.contains("c8g.4xlarge")));
+
+        // 5. VcpuLimitExceeded and InstanceLimitExceeded stop immediately on the quota path
+        for quota_code in ["VcpuLimitExceeded", "InstanceLimitExceeded"] {
+            let mut quota_tried = Vec::new();
+            let err_quota = launch_on_demand_with_fallback(&types, |it| {
+                quota_tried.push(it.to_string());
+                async move {
+                    Err(classify_on_demand_error(
+                        Some(quota_code),
+                        "vCPU or instance limit exceeded",
+                        anyhow::anyhow!("quota"),
+                    ))
+                }
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(quota_tried, vec!["c7g.4xlarge"]);
+            assert!(
+                matches!(err_quota, LaunchError::NoCapacity(ref m) if m.contains(quota_code)),
+                "expected NoCapacity for {quota_code}, got {err_quota:?}"
+            );
+        }
+
+        // 6. Unexpected error (e.g. UnauthorizedOperation) returns LaunchError::Other immediately
+        let mut auth_tried = Vec::new();
+        let err_other = launch_on_demand_with_fallback(&types, |it| {
+            auth_tried.push(it.to_string());
+            async {
+                Err(classify_on_demand_error(
+                    Some("UnauthorizedOperation"),
+                    "Access denied",
+                    anyhow::anyhow!("access denied"),
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(auth_tried, vec!["c7g.4xlarge"]);
+        assert!(matches!(err_other, LaunchError::Other(_)));
+
+        // 7. End-to-end with ElasticScaler + FakeCapacityProvider simulating fallback + quota backoff
+        let dir = tempfile::tempdir().unwrap();
+        let state = ServerState::load(dir.path(), None).unwrap();
+        let clock = Arc::new(FakeClock::new(1_000_000_000_000));
+        let provider = FakeCapacityProvider::new(clock.clone());
+        provider.set_instance_type("aarch64", "c8g.4xlarge");
+        let mut cfg = test_config();
+        cfg.aws.market = AwsMarket::OnDemand;
+        cfg.aws
+            .targets
+            .get_mut("linux/aarch64")
+            .unwrap()
+            .instance_types = vec!["c7g.4xlarge".to_string(), "c8g.4xlarge".to_string()];
+
+        let mut scaler = ElasticScaler::new(cfg, provider.clone(), clock.clone());
+        let pipeline = r#"
+            [pipeline]
+            name = "arm-ondemand"
+            schema_version = 1
+            [step.build]
+            target = { os = "linux", arch = "aarch64" }
+            exec = ["cargo", "build"]
+        "#;
+        state
+            .create_run(pipeline, "test", None, None, BTreeMap::new())
+            .unwrap();
+
+        scaler.tick(&state).await.unwrap();
+        clock.advance_secs(125);
+        // Simulate VcpuLimitExceeded on first attempt -> graceful NoCapacity backoff
+        provider.fail_next_launch_no_capacity("VcpuLimitExceeded: quota reached");
+        let rep1 = scaler.tick(&state).await.unwrap();
+        assert!(rep1.launched.is_empty());
+        assert_eq!(rep1.no_capacity.len(), 1);
+        assert!(rep1.launch_errors.is_empty());
+
+        // Next tick succeeds with fallback type c8g.4xlarge
+        let rep2 = scaler.tick(&state).await.unwrap();
+        assert_eq!(rep2.launched.len(), 1);
+        let tracked = scaler.tracked_instances().values().next().unwrap();
+        assert_eq!(tracked.instance_type, "c8g.4xlarge");
+        assert_eq!(tracked.vcpus, 16);
     }
 }
