@@ -337,7 +337,8 @@ Resources:
             apt-get update -y
             apt-get install -y --no-install-recommends \
               build-essential pkg-config libfontconfig1-dev libclang-dev clang \
-              git curl xz-utils fonts-liberation2 ca-certificates jq gnupg awscli
+              git curl xz-utils fonts-liberation2 fonts-liberation-sans-narrow ca-certificates jq gnupg awscli \
+              procps python3 chromium mesa-vulkan-drivers libvulkan1 vulkan-tools
 
             # 3. Read instance identity & tags via IMDSv2
             IMDS_TOKEN=$(curl -sS -X PUT "http://169.254.169.254/latest/api/token" \
@@ -554,7 +555,8 @@ Resources:
             apt-get update -y
             apt-get install -y --no-install-recommends \
               build-essential pkg-config libfontconfig1-dev libclang-dev clang \
-              git curl xz-utils fonts-liberation2 ca-certificates jq gnupg awscli
+              git curl xz-utils fonts-liberation2 fonts-liberation-sans-narrow ca-certificates jq gnupg awscli \
+              procps python3 chromium mesa-vulkan-drivers libvulkan1 vulkan-tools
 
             IMDS_TOKEN=$(curl -sS -X PUT "http://169.254.169.254/latest/api/token" \
               -H "X-aws-ec2-metadata-token-ttl-seconds: 300")
