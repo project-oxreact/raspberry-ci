@@ -29,7 +29,7 @@ Parameters:
 
   RunnerReleaseBaseUrl:
     Type: String
-    Default: "https://github.com/project-strange-quark/raspberry-ci/releases/download/v0.1.0"
+    Default: "https://github.com/project-oxreact/raspberry-ci/releases/download/v0.1.0"
     Description: Base URL serving rci-runner-linux-x86_64 and rci-runner-linux-aarch64 binaries.
 
   RunnerSha256X8664:
@@ -369,7 +369,7 @@ Resources:
               --hostname="$TS_HOSTNAME" --accept-dns=true
             unset TS_AUTH_KEY
 
-            # 5. Prepare rci user & Strange Quark repo cache paths
+            # 5. Prepare rci user & Oxreact repo cache paths
             id -u rci >/dev/null 2>&1 || useradd -m -s /bin/bash rci
             install -d -o rci -g rci -m 0755 /home/rci/.rci-runner /home/rci/.rci-runner/repos /mnt/rci-cache/repos
 

@@ -153,12 +153,12 @@ By default (`CreateControlPlaneUser=true`), the stack creates `ControlPlaneUser`
 
 ## Release Binaries Required for Bootstrap
 
-The Phase 1 bootstrap script downloads the prebuilt `rci-runner` binary from `RunnerReleaseBaseUrl` (GitHub Release assets of `project-strange-quark/raspberry-ci`) and verifies its SHA-256 digest:
+The Phase 1 bootstrap script downloads the prebuilt `rci-runner` binary from `RunnerReleaseBaseUrl` (GitHub Release assets of `project-oxreact/raspberry-ci`) and verifies its SHA-256 digest:
 
 - `<RunnerReleaseBaseUrl>/rci-runner-linux-x86_64`
 - `<RunnerReleaseBaseUrl>/rci-runner-linux-aarch64`
 
-Publish both binaries as GitHub Release assets on `project-strange-quark/raspberry-ci` and pin their SHA-256 digests via the `RunnerSha256X8664` and `RunnerSha256Aarch64` stack parameters so instances verify integrity before executing.
+Publish both binaries as GitHub Release assets on `project-oxreact/raspberry-ci` and pin their SHA-256 digests via the `RunnerSha256X8664` and `RunnerSha256Aarch64` stack parameters so instances verify integrity before executing.
 
 ## Operator Setup Checklist (in `eu-north-1`)
 
@@ -184,7 +184,7 @@ Publish both binaries as GitHub Release assets on `project-strange-quark/raspber
        ServerUrl=http://rci-server.tailnet-example.ts.net:8443 \
        TailscaleTag=tag:rci-elastic \
        VpcId=vpc-00000000000000000 \
-       RunnerReleaseBaseUrl=https://github.com/project-strange-quark/raspberry-ci/releases/download/v0.1.0 \
+       RunnerReleaseBaseUrl=https://github.com/project-oxreact/raspberry-ci/releases/download/v0.1.0 \
        RunnerSha256X8664=<sha256-of-rci-runner-linux-x86_64> \
        RunnerSha256Aarch64=<sha256-of-rci-runner-linux-aarch64>
    ```

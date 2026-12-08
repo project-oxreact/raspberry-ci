@@ -12,7 +12,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "BSD-3-Clause"
-repository = "https://github.com/project-strange-quark/raspberry-ci"
+repository = "https://github.com/project-oxreact/raspberry-ci"
 authors = ["Raspberry CI Contributors"]
 
 [workspace.dependencies]
