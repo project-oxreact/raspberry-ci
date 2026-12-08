@@ -604,7 +604,7 @@ mod tests {
     fn two_runners_of_one_target_never_split_affinity_group() {
         let toml = r#"
             [pipeline]
-            name = "strange-quark-track"
+            name = "oxreact-track"
             schema_version = 1
 
             [step.checkout]
