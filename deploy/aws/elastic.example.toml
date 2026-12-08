@@ -30,12 +30,14 @@ ssm_token_prefix = "/rci/enroll"
 # Compute-optimized 16-vCPU pools in eu-north-1 (no T-family burstables), ordered by On-Demand price.
 # On-Demand launches try instance_types in order and fall back on InsufficientInstanceCapacity/Unsupported.
 # Replace launch_template_id values with the CloudFormation stack outputs.
+# "$Latest": a stack update adds a launch template version but keeps the
+# default version at 1, so "$Default" would keep launching the old one.
 [aws.targets."linux/aarch64"]
 launch_template_id = "lt-00000000000000002"
-launch_template_version = "$Default"
+launch_template_version = "$Latest"
 instance_types = ["c7g.4xlarge", "c8g.4xlarge"]
 
 [aws.targets."linux/x86_64"]
 launch_template_id = "lt-00000000000000001"
-launch_template_version = "$Default"
+launch_template_version = "$Latest"
 instance_types = ["c7i.4xlarge", "c7a.4xlarge"]
