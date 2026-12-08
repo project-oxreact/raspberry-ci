@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_INSTANCES: usize = 2;
 pub const DEFAULT_MAX_VCPUS: u32 = 32;
+pub const DEFAULT_ONDEMAND_VCPU_QUOTA_CODE: &str = "L-1216C47A";
+pub const DEFAULT_SPOT_VCPU_QUOTA_CODE: &str = "L-34B43A08";
 pub const DEFAULT_SCALE_UP_GRACE_SECS: u64 = 120;
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_MAX_LIFETIME_SECS: u64 = 6 * 3600;
@@ -14,6 +16,28 @@ pub const DEFAULT_LAUNCH_TIMEOUT_SECS: u64 = 900;
 pub const DEFAULT_RECONCILE_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_TOKEN_TTL_SECS: u64 = 900;
 pub const DEFAULT_AWS_REGION: &str = "eu-north-1";
+
+/// EC2 purchasing option for elastic runners.
+/// Defaults to `OnDemand` (`ec2:RunInstances`), which works on the Paid plan of the new AWS
+/// experience where `ec2:CreateFleet` and Spot launches are denied by the plan's managed SCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AwsMarket {
+    #[default]
+    OnDemand,
+    Spot,
+}
+
+impl AwsMarket {
+    /// AWS Service Quotas code for Running Standard (A, C, D, H, I, M, R, T, Z) vCPUs.
+    #[allow(dead_code)]
+    pub const fn vcpu_quota_code(self) -> &'static str {
+        match self {
+            Self::OnDemand => DEFAULT_ONDEMAND_VCPU_QUOTA_CODE,
+            Self::Spot => DEFAULT_SPOT_VCPU_QUOTA_CODE,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ElasticConfig {
@@ -34,8 +58,9 @@ pub struct ElasticConfig {
     #[serde(default = "default_max_instances")]
     pub max_instances: usize,
 
-    /// Hard cap on simultaneously running/launching Spot vCPUs across all targets
-    /// (default 32, matching the eu-north-1 Standard Spot vCPU quota L-34B43A08).
+    /// Hard cap on simultaneously running/launching elastic vCPUs across all targets
+    /// (default 32; fits two 16-vCPU 4xlarge instances under both the On-Demand quota L-1216C47A
+    /// and Spot quota L-34B43A08 in eu-north-1).
     #[serde(default = "default_max_vcpus")]
     pub max_vcpus: u32,
 
@@ -63,7 +88,7 @@ pub struct ElasticConfig {
     #[serde(default = "default_token_ttl_secs")]
     pub token_ttl_secs: u64,
 
-    /// AWS EC2 Spot provider configuration.
+    /// AWS EC2 capacity provider configuration.
     #[serde(default)]
     pub aws: AwsElasticConfig,
 }
@@ -73,11 +98,16 @@ pub struct AwsElasticConfig {
     #[serde(default = "default_aws_region")]
     pub region: String,
 
+    /// EC2 market (`"on-demand"` via `RunInstances` or `"spot"` via `CreateFleet`).
+    /// Defaults to `"on-demand"`.
+    #[serde(default)]
+    pub market: AwsMarket,
+
     /// SSM Parameter Store prefix for one-time enrollment token handoff (default `/rci/enroll`).
     #[serde(default = "default_ssm_token_prefix")]
     pub ssm_token_prefix: String,
 
-    /// Per-target launch template and Spot instance type pool.
+    /// Per-target launch template and ordered compute instance type pool.
     /// Only `linux/x86_64` and `linux/aarch64` are permitted.
     #[serde(default)]
     pub targets: BTreeMap<String, AwsTargetConfig>,
@@ -114,6 +144,7 @@ impl Default for AwsElasticConfig {
     fn default() -> Self {
         Self {
             region: default_aws_region(),
+            market: AwsMarket::default(),
             ssm_token_prefix: default_ssm_token_prefix(),
             targets: BTreeMap::new(),
         }
